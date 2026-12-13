@@ -463,7 +463,7 @@ def windows_entry_specs(root: Path) -> list[str]:
         for path in sorted(preload.glob("*.ts")):
             if not path.name.endswith(".d.ts"):
                 specs.append(f"preload/{path.name}")
-    for stem in ("main", "captureEntry", "glow", "insightToast"):
+    for stem in ("main", "captureEntry", "deviceEntry", "glow", "insightToast"):
         for suffix in (".tsx", ".ts"):
             if (root / f"desktop/windows/src/renderer/src/{stem}{suffix}").is_file():
                 specs.append(f"renderer/src/{stem}{suffix}")

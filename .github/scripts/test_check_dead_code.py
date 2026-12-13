@@ -221,6 +221,16 @@ class DeadCodeRatchetTests(unittest.TestCase):
         self.assertNotIn("desktop/windows/src/preload/index.d.ts", windows_scan.dead)
         self.assertNotIn("desktop/windows/src/renderer/src/component.test.ts", windows_scan.dead)
 
+    def test_windows_hidden_device_renderer_is_an_entry_not_an_allowlisted_tree(self) -> None:
+        renderer = "desktop/windows/src/renderer/src"
+        write(self.root, f"{renderer}/deviceEntry.tsx", "import './device/DeviceApp';\n")
+        write(self.root, f"{renderer}/device/DeviceApp.tsx", "export const device = 1;\n")
+        write(self.root, f"{renderer}/device/orphan.ts", "export const orphan = 1;\n")
+        dead = scan_windows(self.root).dead
+        self.assertNotIn(f"{renderer}/deviceEntry.tsx", dead)
+        self.assertNotIn(f"{renderer}/device/DeviceApp.tsx", dead)
+        self.assertIn(f"{renderer}/device/orphan.ts", dead)
+
     def test_allowlist_entry_without_reason_is_rejected(self) -> None:
         seed_allowlist(self.root)
         allowlist_path = self.root / ".github/scripts/dead_code/flutter.allowlist.json"
