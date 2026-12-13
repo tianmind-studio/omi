@@ -84,11 +84,10 @@ describe('hfCache.planResume', () => {
 })
 
 describe('registry', () => {
-  it('builds the HF resolve URL + honors a mirror endpoint', () => {
+  it('builds the HF resolve URL for the requested revision', () => {
     expect(hfDownloadUrl(entry)).toBe(
       'https://huggingface.co/bartowski/Qwen2.5-3B-Instruct-GGUF/resolve/main/' + entry.file
     )
-    expect(hfDownloadUrl(entry, 'https://hf-mirror.com/')).toContain('https://hf-mirror.com/bartowski/')
   })
   it('keeps the file inside a per-model dir + adds a .part sibling', () => {
     expect(modelFilePath('/ud', entry)).toBe(join('/ud', 'models', 'x', entry.file))

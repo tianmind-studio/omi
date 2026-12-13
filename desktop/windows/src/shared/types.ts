@@ -2737,7 +2737,6 @@ export type ModelStatus = {
   entry: ModelEntry
   state: ModelInstallState
   bytesOnDisk: number
-  fromCache: boolean
 }
 
 export type ModelDownloadProgress = {

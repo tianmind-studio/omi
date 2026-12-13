@@ -1,10 +1,16 @@
 import { app, BrowserWindow, ipcMain } from 'electron'
 import { stat } from 'fs/promises'
-import type { ModelDownloadProgress, ModelEntry, ModelInstallState, ModelStatus } from '../../shared/types'
+import type {
+  ModelDownloadProgress,
+  ModelEntry,
+  ModelInstallState,
+  ModelStatus
+} from '../../shared/types'
 import { MODEL_REGISTRY, findModel, modelFilePath, modelPartPath } from '../modelStore/registry'
 import { deleteModel, downloadModel } from '../modelStore/downloader'
 
 const controllers = new Map<string, AbortController>()
+const deleting = new Set<string>()
 
 // installed if the final file exists; partial if a resumable .part is present.
 async function sizeAtPath(p: string): Promise<number> {
@@ -37,7 +43,7 @@ export function registerModelManagerHandlers(): void {
     const out: ModelStatus[] = []
     for (const entry of MODEL_REGISTRY) {
       const { state, bytes } = await probe(entry)
-      out.push({ entry, state, bytesOnDisk: bytes, fromCache: false })
+      out.push({ entry, state, bytesOnDisk: bytes })
     }
     return out
   })
@@ -46,6 +52,7 @@ export function registerModelManagerHandlers(): void {
     const entry = findModel(id)
     if (!entry) return { ok: false, error: 'unknown model' }
     if (controllers.has(id)) return { ok: false, error: 'already downloading' }
+    if (deleting.has(id)) return { ok: false, error: 'deleting model' }
     const controller = new AbortController()
     controllers.set(id, controller)
     // The engine reports failures as progress phases; mirror the terminal phase
@@ -69,19 +76,24 @@ export function registerModelManagerHandlers(): void {
   })
 
   ipcMain.handle('models:cancel', (_e, id: string) => {
-    controllers.get(id)?.abort()
-    controllers.delete(id)
-    // Guarantee a terminal 'cancelled' signal for the UI even if the abort races
-    // the read loop (which can otherwise surface as 'error'). The engine's own
-    // cancel emit is idempotent alongside this one.
-    broadcast({ id, received: 0, total: 0, phase: 'cancelled' })
+    const controller = controllers.get(id)
+    if (!controller || controller.signal.aborted) return false
+    // The download owns both its terminal event and its slot until the writer closes.
+    controller.abort()
     return true
   })
 
   ipcMain.handle('models:delete', async (_e, id: string) => {
     const entry = findModel(id)
     if (!entry) return { ok: false, error: 'unknown model' }
-    await deleteModel(entry, app.getPath('userData'))
-    return { ok: true }
+    if (controllers.has(id)) return { ok: false, error: 'already downloading' }
+    if (deleting.has(id)) return { ok: false, error: 'deleting model' }
+    deleting.add(id)
+    try {
+      await deleteModel(entry, app.getPath('userData'))
+      return { ok: true }
+    } finally {
+      deleting.delete(id)
+    }
   })
 }

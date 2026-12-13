@@ -65,8 +65,7 @@ export function modelPartPath(userDataDir: string, entry: ModelEntry): string {
   return modelFilePath(userDataDir, entry) + '.part'
 }
 
-/** The HF "resolve" download URL (optionally via a mirror host). */
-export function hfDownloadUrl(entry: ModelEntry, endpoint = 'https://huggingface.co'): string {
-  const base = endpoint.replace(/\/$/, '')
-  return `${base}/${entry.repo}/resolve/${entry.revision}/${entry.file}`
+/** Resolve the pinned revision through the desktop network stack. */
+export function hfDownloadUrl(entry: ModelEntry): string {
+  return `https://huggingface.co/${entry.repo}/resolve/${entry.revision}/${entry.file}`
 }
