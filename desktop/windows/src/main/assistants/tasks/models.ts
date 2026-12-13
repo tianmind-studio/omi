@@ -42,10 +42,14 @@ export type ExtractedTask = {
 
 const VALID_PRIORITIES: readonly TaskPriority[] = ['high', 'medium', 'low']
 
-/** Swift `title.split(separator: " ").count` — split on the ASCII space,
- *  omitting empty subsequences (so runs of spaces and leading/trailing spaces
- *  don't inflate the count). */
+const wordSegmenter = new Intl.Segmenter('und', { granularity: 'word' })
+
+/** Preserve the English split. In uncased scripts a sentence need not
+ *  contain spaces; use ICU word boundaries and ignore punctuation. */
 export function wordCount(title: string): number {
+  if (/\p{Lo}/u.test(title)) {
+    return Array.from(wordSegmenter.segment(title)).filter((s) => s.isWordLike).length
+  }
   return title.split(' ').filter((w) => w.length > 0).length
 }
 
@@ -149,9 +153,8 @@ const GENERIC_PATTERNS: readonly string[] = [
 ]
 
 /**
- * Mac `validateTaskTitle` (TA:1338–1379), ported verbatim. Returns an error
- * string when the title is too vague, else `null`. `wordCount` is passed in
- * (computed by the caller on the untrimmed title, Swift-style — see `wordCount`).
+ * Based on Mac `validateTaskTitle` (TA:1338–1379). Returns an error
+ * string when the title is too vague, else `null`.
  */
 export function validateTaskTitle(title: string, count: number): string | null {
   const trimmed = title.trim()
@@ -174,6 +177,11 @@ export function validateTaskTitle(title: string, count: number): string | null {
       return `Title too generic (matches vague pattern '${pattern}')`
     }
   }
+
+  // Capitalization cannot identify names in uncased scripts. Check the dominant
+  // script so one quoted foreign character doesn't exempt an English title.
+  const uncased = trimmed.match(/\p{Lo}/gu)?.length ?? 0
+  if (uncased > (trimmed.match(/\p{Cased_Letter}/gu)?.length ?? 0)) return null
 
   // Must contain at least one capitalized proper noun (person, project, app name)
   // Heuristic: after the first word (verb), there should be at least one word starting with uppercase

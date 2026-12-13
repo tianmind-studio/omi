@@ -6,7 +6,8 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 const h = vi.hoisted(() => ({ fetch: vi.fn() }))
 vi.mock('electron', () => ({ net: { fetch: h.fetch }, BrowserWindow: { getAllWindows: () => [] } }))
 vi.mock('../core/session', () => ({
-  getBackendSession: () => null,
+  getBackendSession: () => ({ apiBase: 'a', desktopApiBase: 'd', token: 't' }),
+  fetchWithFreshToken: async () => Response.json({ language: 'es-419' }),
   getSessionEpoch: () => 0,
   getAbortSignal: () => undefined
 }))
@@ -33,7 +34,6 @@ import {
 import { setAppSettings } from '../../appSettings'
 import type { GoalContextData } from './context'
 import { geminiClientPlatform } from '../../../shared/geminiProxy'
-import type { BackendSession } from '../core/session'
 
 beforeEach(() => vi.clearAllMocks())
 
@@ -281,13 +281,15 @@ describe('generateSuggestionText — proxy transport', () => {
         ]
       })
     })
-    const session: BackendSession = { apiBase: 'a', desktopApiBase: 'd', token: 't' }
-    const text = await generateSuggestionText(session, 'prompt')
+    const text = await generateSuggestionText(0, 'prompt')
     expect(text).toContain('suggested_title')
     expect(h.fetch).toHaveBeenCalledTimes(1)
     const [url, init] = h.fetch.mock.calls[0] as [string, RequestInit]
     expect(url).toBe(`d/v1/proxy/gemini/models/${MODEL}:generateContent`)
     expect(init.method).toBe('POST')
+    expect(JSON.parse(init.body as string).systemInstruction.parts[0].text).toContain(
+      'Spanish (es-419)'
+    )
     expect(init.headers).toMatchObject({
       'Content-Type': 'application/json',
       Authorization: 'Bearer t',

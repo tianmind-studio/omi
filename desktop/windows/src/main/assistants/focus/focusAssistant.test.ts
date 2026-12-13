@@ -40,6 +40,8 @@ vi.mock('./persist', () => ({ persistFocusSession: h.persistFocusSession }))
 vi.mock('../core/frameImage', () => ({ readFrameImageBase64: h.readFrameImageBase64 }))
 vi.mock('../core/session', () => ({
   getBackendSession: h.getBackendSession,
+  getAbortSignal: () => undefined,
+  fetchWithFreshToken: async () => Response.json({ language: 'ar' }),
   getSessionEpoch: () => 1
 }))
 vi.mock('./context', () => ({ loadFocusContext: h.loadFocusContext }))
@@ -153,6 +155,7 @@ describe('analyze — transitions', () => {
     h.analyzeScreenshot.mockResolvedValue(verdict({ status: 'focused', message: 'nice' }))
     const a = new FocusAssistant()
     await a.analyze(frame())
+    expect(h.analyzeScreenshot.mock.calls[0][1]).toContain('Arabic (ar)')
     expect(h.persistFocusSession).toHaveBeenCalledTimes(1)
     expect(h.showGlow).not.toHaveBeenCalled()
     expect(h.notifyProactive).not.toHaveBeenCalled()

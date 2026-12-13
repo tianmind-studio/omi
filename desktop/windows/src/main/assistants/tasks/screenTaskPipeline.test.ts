@@ -2,12 +2,18 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const h = vi.hoisted(() => ({
   epoch: 7,
+  language: vi.fn(),
   fetch: vi.fn(),
   recordFallback: vi.fn()
 }))
 
 vi.mock('electron', () => ({ net: { fetch: h.fetch } }))
-vi.mock('../core/session', () => ({ getAbortSignal: () => undefined, getSessionEpoch: () => h.epoch }))
+vi.mock('../core/session', () => ({
+  getAbortSignal: () => undefined,
+  getSessionEpoch: () => h.epoch,
+  getBackendSession: () => session(),
+  fetchWithFreshToken: h.language
+}))
 vi.mock('../aiUserProfile/service', () => ({ getLatestProfileText: () => 'Profile' }))
 vi.mock('../../ocr/helperProcess', () => ({ helperProcess: { ocr: vi.fn() } }))
 vi.mock('../../observability/fallback', () => ({ recordFallback: h.recordFallback }))
@@ -21,6 +27,7 @@ import {
   type ScreenTaskGateResult
 } from './screenTaskPipeline'
 import type { BackendSession } from '../core/session'
+import { resetUserLanguageCache } from '../core/outputLanguage'
 import type { TaskSearchResult } from './toolBackends'
 
 const session = (): BackendSession => ({ apiBase: 'https://api.test', desktopApiBase: 'https://desktop.test', token: 'token' })
@@ -94,6 +101,8 @@ function modelResponse(tasks: Record<string, unknown>[]): Response {
 beforeEach(() => {
   vi.clearAllMocks()
   h.epoch = 7
+  resetUserLanguageCache()
+  h.language.mockReset().mockImplementation(async () => Response.json({ language: 'en' }))
 })
 
 describe('runScreenTaskPipeline', () => {
@@ -109,7 +118,52 @@ describe('runScreenTaskPipeline', () => {
       user_context: 'Profile'
     }, undefined)
     expect(deps.extract).not.toHaveBeenCalled()
+    expect(h.language).not.toHaveBeenCalled()
     expect(result).toMatchObject({ results: [], gateOutcome: 'rejected', auditSample: false })
+  })
+
+  it.each([
+    ['zh', 'Chinese', '明天把季度预算报告发给上海团队'],
+    ['ja', 'Japanese', '明日の会議で田中さんに予算案を提出する'],
+    ['ar', 'Arabic', 'أرسل تقرير الميزانية إلى فريق القاهرة غدا']
+  ])('sends a localized prompt and retains a concrete %s task', async (language, name, title) => {
+    h.language.mockResolvedValueOnce(Response.json({ language }))
+    h.fetch.mockResolvedValueOnce(modelResponse([{ ...taskJson(), title }]))
+    const deps = { ...pipelineDeps(), extract: requestScreenExtraction }
+    const { results } = await runScreenTaskPipeline(pipelineParams, deps)
+    const prompt = JSON.parse(h.fetch.mock.calls[0][1].body).systemInstruction.parts[0].text
+    expect(prompt).toContain(`${name} (${language})`)
+    expect(prompt).not.toContain('English title')
+    expect(results.map((task) => task.title)).toEqual([title])
+  })
+
+  it('stops when the session changes during the language lookup', async () => {
+    h.language.mockImplementationOnce(async () => {
+      h.epoch++
+      return Response.json({ language: 'es' })
+    })
+    const deps = pipelineDeps()
+    await expect(runScreenTaskPipeline(pipelineParams, deps)).rejects.toMatchObject({
+      name: 'AbortError'
+    })
+    expect(deps.extract).not.toHaveBeenCalled()
+  })
+
+  it('rechecks screen analysis permission after the language lookup', async () => {
+    let enabled = true
+    h.language.mockImplementationOnce(async () => {
+      enabled = false
+      return Response.json({ language: 'es' })
+    })
+    const deps = pipelineDeps()
+    const validateWork = (): void => {
+      if (!enabled) throw new DOMException('Analysis disabled', 'AbortError')
+    }
+    const run = runScreenTaskPipeline({ ...pipelineParams, validateWork }, deps)
+    await expect(run).rejects.toMatchObject({
+      name: 'AbortError'
+    })
+    expect(deps.extract).not.toHaveBeenCalled()
   })
 
   it('fails open from an unavailable JEV gate into exactly one reserved-capacity request', async () => {
@@ -117,6 +171,7 @@ describe('runScreenTaskPipeline', () => {
     const result = await runScreenTaskPipeline(pipelineParams, deps)
     expect(deps.extract).toHaveBeenCalledTimes(1)
     expect(deps.extract.mock.calls[0][1]).toMatchObject({
+      systemPrompt: expect.stringContaining('verb-first English title'),
       gateOutcome: 'fail_open', auditSample: false, clientBypass: true
     })
     expect(deps.fallback).toHaveBeenCalledWith('gate_unavailable')
@@ -158,6 +213,7 @@ describe('screen-task gateway requests', () => {
       taskJson()
     ]))
     const results = await requestScreenExtraction(session(), {
+      systemPrompt: 'Test extraction prompt',
       app: 'Slack', today: '2026-10-07', profile: 'Profile', related: [activeTask], imageBase64: 'image',
       gateOutcome: 'passed', auditSample: false, clientBypass: false
     })

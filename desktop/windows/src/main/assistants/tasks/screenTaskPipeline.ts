@@ -8,7 +8,8 @@ import { recordFallback } from '../../observability/fallback'
 import { GeminiLane } from '../../../shared/geminiAttribution'
 import { geminiClientPlatform, geminiProxyFetch } from '../../../shared/geminiProxy'
 import type { BackendSession } from '../core/session'
-import { getAbortSignal, getSessionEpoch } from '../core/session'
+import { getAbortSignal, getBackendSession, getSessionEpoch } from '../core/session'
+import { withOutputLanguage } from '../core/outputLanguage'
 import type { TaskSearchResult } from './toolBackends'
 import { executeKeywordSearch } from './toolBackends'
 import { parseStructuredTask, type ExtractedTask } from './models'
@@ -57,20 +58,7 @@ type ScreenTaskPipelineDeps = {
   profile: () => string | null
   search: (query: string) => Promise<TaskSearchResult[]>
   gate: (session: BackendSession, body: GateRequest, signal?: AbortSignal) => Promise<ScreenTaskGateResult>
-  extract: (
-    session: BackendSession,
-    params: {
-      app: string
-      today: string
-      profile: string
-      related: TaskSearchResult[]
-      imageBase64: string
-      gateOutcome: ScreenTaskGateResult['gateOutcome']
-      auditSample: boolean
-      clientBypass: boolean
-    },
-    signal?: AbortSignal
-  ) => Promise<ExtractedTask[]>
+  extract: typeof requestScreenExtraction
   fallback: (reason: string) => void
 }
 
@@ -95,7 +83,13 @@ class ScreenTaskGatewayHttpError extends Error {
   }
 }
 
-const SYSTEM_PROMPT = `You find tasks for the user from what is on their screen. Return JSON only.
+const ENGLISH_TITLE = 'Use a verb-first English title of 6–15 words'
+const LOCALIZED_TITLE =
+  'Use a natural, action-oriented title of 6–15 words in the preferred language'
+
+const systemPromptFor = (
+  titleRule: string
+): string => `You find tasks for the user from what is on their screen. Return JSON only.
 
 A task exists only when another person asked the user to do something and the user agreed or committed; another person directly asked the user to act or answer and they have not done or declined it; or the user wrote an explicit reminder for themselves.
 
@@ -103,7 +97,10 @@ Skip conversation sidebars, inboxes, lists, overviews, public/group requests not
 
 Existing tasks are supplied with the screen context. For a new task, set relation=new and related_id to an empty string. If it is an unchanged duplicate, set relation=duplicate and its active task ID. For a meaningful change to an active task, set relation=refines and its active task ID. If the screen proves an active task is done, set relation=completes, its active task ID, and capture_kind=already_done. Never invent IDs. Staged tasks count as duplicates and have no relation ID. The application will only stage genuinely new tasks.
 
-Use a verb-first English title of 6–15 words naming a person, project, or concrete deliverable. Set deadline to yyyy-MM-dd only when stated or clearly implied, resolved from today's date, never in the past; otherwise use an empty string. Return at most eight tasks. Keep description under 64 characters, evidence empty, and both summaries under 96 characters. Report owner, concrete_deliverable, public_broadcast, direct_mention, ownership_confidence, tags, source_category, and source_subcategory from visible evidence. Do not infer facts hidden by the screenshot.`
+${titleRule} naming a person, project, or concrete deliverable. Set deadline to yyyy-MM-dd only when stated or clearly implied, resolved from today's date, never in the past; otherwise use an empty string. Return at most eight tasks. Keep description under 64 characters, evidence empty, and both summaries under 96 characters. Report owner, concrete_deliverable, public_broadcast, direct_mention, ownership_confidence, tags, source_category, and source_subcategory from visible evidence. Do not infer facts hidden by the screenshot.`
+
+const SYSTEM_PROMPT = systemPromptFor(ENGLISH_TITLE)
+const LOCALIZED_SYSTEM_PROMPT = systemPromptFor(LOCALIZED_TITLE)
 
 const RESPONSE_SCHEMA = {
   type: 'OBJECT',
@@ -362,6 +359,7 @@ async function requestScreenExtraction(
     app: string
     today: string
     profile: string
+    systemPrompt: string
     related: TaskSearchResult[]
     imageBase64: string
     gateOutcome: ScreenTaskGateResult['gateOutcome']
@@ -378,7 +376,7 @@ async function requestScreenExtraction(
   ].join('\n')
   const body = {
     contents: [{ role: 'user', parts: [{ text: prompt }, { inlineData: { mimeType: 'image/jpeg', data: params.imageBase64 } }] }],
-    systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+    systemInstruction: { parts: [{ text: params.systemPrompt }] },
     generationConfig: {
       responseMimeType: 'application/json',
       responseSchema: RESPONSE_SCHEMA,
@@ -497,7 +495,14 @@ export async function runScreenTaskPipeline(
 
   if (!shouldExtract) return { results: [], gateOutcome, auditSample }
   validateWork()
-  const results = await d.extract(params.session, {
+  // Don't fetch a language for a rejected frame. The lookup may refresh the
+  // session, or screen analysis may be disabled while waiting for it.
+  const systemPrompt = await withOutputLanguage(SYSTEM_PROMPT, LOCALIZED_SYSTEM_PROMPT)
+  validateWork()
+  const session = getBackendSession()
+  if (!session) throw new DOMException('Session ended', 'AbortError')
+  const extraction = {
+    systemPrompt,
     app: params.app,
     today: params.today,
     profile,
@@ -506,7 +511,8 @@ export async function runScreenTaskPipeline(
     gateOutcome,
     auditSample,
     clientBypass
-  }, signal)
+  }
+  const results = await d.extract(session, extraction, signal)
   validateWork()
   return { results, gateOutcome, auditSample }
 }

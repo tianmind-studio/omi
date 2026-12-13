@@ -32,6 +32,8 @@ vi.mock('../core/notify', () => ({ notificationsActive: h.notificationsActive })
 vi.mock('../core/frameImage', () => ({ readFrameImageBase64: h.readFrameImageBase64 }))
 vi.mock('../core/session', () => ({
   getBackendSession: h.getBackendSession,
+  getAbortSignal: () => undefined,
+  fetchWithFreshToken: async () => Response.json({ language: 'vi' }),
   getSessionEpoch: () => 1
 }))
 vi.mock('../../ipc/db', () => ({ recentMemories: h.recentMemories }))
@@ -148,6 +150,7 @@ describe('analyze — extraction pipeline', () => {
     h.extractMemory.mockResolvedValue(result())
     const a = new MemoryAssistant()
     await a.analyze(frame({ id: 7, app: 'Slack', windowTitle: 'Acme — general' }))
+    expect(h.extractMemory.mock.calls[0][1]).toContain('Vietnamese (vi)')
     expect(h.persistMemory).toHaveBeenCalledTimes(1)
     const [payload, epoch] = h.persistMemory.mock.calls[0]
     expect(payload).toEqual({

@@ -80,6 +80,11 @@ describe('parseStructuredTask', () => {
 
   it('returns null when the title fails validation (too short)', () => {
     expect(parseStructuredTask(fullArgs({ title: 'Send the deck now' }))).toBeNull()
+    expect(parseStructuredTask(fullArgs({ title: '发报告' }))).toBeNull()
+    expect(parseStructuredTask(fullArgs({ title: 'أرسل التقرير' }))).toBeNull()
+    expect(
+      parseStructuredTask(fullArgs({ title: 'send the report to the whole team 明' }))
+    ).toBeNull()
   })
 
   it('applies Mac defaults for missing priority / confidence / tags', () => {
