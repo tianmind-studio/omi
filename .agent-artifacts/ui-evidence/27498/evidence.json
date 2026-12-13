@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "images": [
+    {
+      "file": "001-desktop-windows-conversations-retry.png",
+      "platform": "desktop-windows",
+      "description": "Windows Conversations renderer in Chrome with synthetic HTTP responses and mocked IPC. A truncated second page leaves recent rows visible with Retry. No account or personal data.",
+      "captured_by": "agent",
+      "source": "playwright-e2e"
+    }
+  ]
+}

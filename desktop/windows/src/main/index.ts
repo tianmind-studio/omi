@@ -17,6 +17,7 @@ import { APP_BG_HEX, HOME_BG_HEX, WCO_SYMBOL_HEX } from '../shared/chrome'
 import iconPath from '../../resources/icon.png?asset'
 import { listCaptureSources } from './ipc/capture'
 import { isAllowedExternalScheme } from './externalUrl'
+import { exposeConversationPageHeaders } from './conversationPageHeaders'
 import { installContextMenu } from './contextMenu'
 import { GPU_CONTEXT_LOST_CHANNEL } from '../shared/types'
 import type { ConversationFolder, LiveNote } from '../shared/types'
@@ -727,6 +728,7 @@ app.whenReady().then(async () => {
       'access-control-allow-headers': ['authorization, content-type, *'],
       'access-control-allow-methods': ['GET, POST, PUT, PATCH, DELETE, OPTIONS']
     }
+    exposeConversationPageHeaders(details, responseHeaders)
     // Preflight gotcha (surfaces only with webSecurity ON): a CORS preflight
     // OPTIONS must get a 2xx carrying the allow-* headers or the browser blocks
     // the real request. The Omi API may not answer OPTIONS with a success + these

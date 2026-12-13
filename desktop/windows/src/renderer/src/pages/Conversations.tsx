@@ -26,7 +26,6 @@ import { getCacheUid } from '../lib/persistentCache'
 import { hideSyncedLocals, reconcileSyncedLocals } from '../lib/sync/conversationsReconcile'
 import { resyncConversation, retryUnsyncedConversations } from '../lib/sync/conversationSync'
 import { backfillCandidates, runBackfill, type BackfillProgress } from '../lib/sync/backfill'
-import type { CloudConversationLite } from '../lib/sync/outbox'
 import {
   applyFilters,
   fetchAllConversations,
@@ -122,6 +121,22 @@ function localToRow(c: LocalConversation): ConversationRow {
   }
 }
 
+function cloudToRow(c: CloudConversation): ConversationRow {
+  const created = c.created_at ? new Date(c.created_at).getTime() : 0
+  return {
+    id: c.id,
+    title: c.structured?.title || 'Untitled conversation',
+    emoji: c.structured?.emoji || undefined,
+    subtitle: c.created_at ? new Date(c.created_at).toLocaleString() : '',
+    preview:
+      c.structured?.overview || summarize(c.transcript_segments).slice(0, 200) || '(no transcript)',
+    source: 'cloud',
+    starred: c.starred ?? undefined,
+    folderId: c.folder_id ?? null,
+    sortAt: created
+  }
+}
+
 function ConversationSkeleton(): React.JSX.Element {
   return (
     <li className="surface-card flex items-center gap-3 p-3">
@@ -149,6 +164,9 @@ export function Conversations(): React.JSX.Element {
     !conversationsCache.loaded && (conversationsCache.rows?.length ?? 0) === 0
   )
   const [error, setError] = useState<string | null>(conversationsCache.error)
+  const [incomplete, setIncomplete] = useState(false)
+  // Live local updates must not publish an in-progress cloud prefix either.
+  const canPublishRef = useRef(conversationsCache.loaded)
   const [query, setQuery] = useState('')
   const [type, setType] = useState<FilterKind>('all')
   const [folderFilter, setFolderFilter] = useState<FolderFilter>({ kind: 'all' })
@@ -195,122 +213,97 @@ export function Conversations(): React.JSX.Element {
       // The account this fetch belongs to; re-checked before committing so a fetch
       // that resolves after an account switch can't publish A's rows under B.
       const originUid = getCacheUid()
-      if (showLoading) setLoading(true)
+      const current = (): boolean =>
+        shouldCommit(gen, loadGenRef.current) && getCacheUid() === originUid
+      const defaultView = isDefaultView(folderFilter, dateRange)
+      // Revalidation must never shrink a warm list to the prefix of a failed fetch.
+      const snapshot = defaultView ? conversationsCache.rows : null
+      const keepSnapshot = !!snapshot?.length
+      if (showLoading && keepSnapshot) setRows(snapshot)
+      setLoading(showLoading && !keepSnapshot)
+      setIncomplete(false)
+      canPublishRef.current = false
       conversationsCache.error = null
       setError(null)
-      const out: ConversationRow[] = []
-      let cloudLite: CloudConversationLite[] = []
-      // Null unless a cloud fetch succeeds; the merge poll only trusts a real
-      // fetch to decide whether the originals are gone.
-      let cloudIds: Set<string> | null = null
-      // Folds the cloud rows loaded so far in with the local ones and publishes the
-      // result. Runs once per list page, so the newest rows paint as soon as the
-      // first page lands and each older page is appended when it arrives.
-      const commit = async (): Promise<void> => {
+
+      const cloudRows: ConversationRow[] = []
+      const cloudIds = new Set<string>()
+      const paint = async (list: CloudConversation[], complete: boolean): Promise<void> => {
+        // The pager preserves first-seen order. Only summarize new transcripts.
+        for (const c of list.slice(cloudRows.length)) {
+          cloudIds.add(c.id)
+          cloudRows.push(cloudToRow(c))
+        }
+        let localRows: LocalConversation[] = []
         try {
-          // Reconcile: rows still awaiting sync whose cloud twin has now appeared
-          // (same started_at/finished_at we posted) are adopted as done — this is
-          // what dissolves a "Sync pending" row into its cloud conversation.
-          const localRows = reconcileSyncedLocals(
-            await window.omi.listLocalConversations(),
-            cloudLite,
-            (id, patch) => window.omi.updateLocalConversationSync(id, patch)
-          )
-          setLocals(localRows)
-          // Synced rows whose cloud twin is in this fetch are hidden (the cloud row
-          // is the real one); if the cloud fetch failed the local copy stays visible.
-          const loadedCloudIds = new Set(cloudLite.map((c) => c.id))
-          for (const c of hideSyncedLocals(localRows, loadedCloudIds)) out.push(localToRow(c))
-          // Opportunistic retry of rows still waiting (throttled inside; serial).
-          void retryUnsyncedConversations(localRows).then((anyDone) => {
-            if (anyDone) refreshCloudConversations()
-          })
+          localRows = await window.omi.listLocalConversations()
         } catch (e) {
           console.error('Failed to load local conversations:', e)
         }
-        // Drop optimistic pendings the backend has now produced, then fold the rest in
-        // at the top so a just-finalized conversation shows instantly.
-        reconcilePending(out.filter((r) => r.source === 'cloud'))
-        // Hide any rows a concurrent cloud mutation has optimistically removed (delete
-        // undo-window / merge) so this fetch can't resurrect them.
+        if (!current()) return
+        // An older page may still contain a local recording's cloud twin.
+        // Don't retry the outbox against a partial set.
+        if (complete) {
+          localRows = reconcileSyncedLocals(localRows, list, (id, patch) =>
+            window.omi.updateLocalConversationSync(id, patch)
+          )
+          void retryUnsyncedConversations(localRows).then((anyDone) => {
+            if (anyDone && current()) refreshCloudConversations()
+          })
+        }
+        setLocals(localRows)
+        reconcilePending(cloudRows)
+        const local = hideSyncedLocals(localRows, cloudIds).map(localToRow)
         const merged = removeRows(
-          [...getPendingConversations(), ...out].sort((a, b) => b.sortAt - a.sortAt),
+          [...getPendingConversations(), ...cloudRows, ...local].sort(
+            (a, b) => b.sortAt - a.sortAt
+          ),
           suppressedIdsRef.current
         )
-        // A superseded fetch (a newer loadAll already started) must not overwrite the
-        // fresher state.
-        if (!shouldCommit(gen, loadGenRef.current)) return
-        // Account-switch guard: if the signed-in account changed while this fetch was
-        // in flight, drop the result entirely — teardown already purged the outgoing
-        // account, and committing here would repopulate its conversations (in memory
-        // AND in the per-uid disk snapshot) under the new account's uid.
-        if (getCacheUid() !== originUid) return
-        // Cache-first resilience: a SILENT revalidation whose cloud fetch failed
-        // (offline cold start, transient blip) must not wipe the already-shown
-        // default-view rows — a hydrated cold-start snapshot or a prior load — down to
-        // local-only. Keep the last-known list on screen (the whole point of cache
-        // first). An explicit loading fetch (true cold start / filter change) still
-        // commits its result, and a new local recording still surfaces via the
-        // subscribeConversations live-refresh path.
-        const cloudFailed = cloudIds === null
-        if (
-          cloudFailed &&
-          !showLoading &&
-          isDefaultView(folderFilter, dateRange) &&
-          (conversationsCache.rows?.length ?? 0) > 0
-        ) {
-          setLoading(false)
-          return
-        }
-        // Only the default view is the canonical shared cache.
-        if (isDefaultView(folderFilter, dateRange)) {
+        if (complete && defaultView) {
+          canPublishRef.current = true
           publishConversationsCache(merged)
-          conversationsCache.loaded = true
         }
         setRows(merged)
         setLoading(false)
       }
-      let committed = false
+
+      let receivedPage = false
       try {
-        for await (const list of fetchAllConversations<CloudConversation>(
-          (params) =>
-            omiApi.get<CloudConversation[]>('/v1/conversations', { params }).then((r) => r.data),
+        for await (const { rows: list, status } of fetchAllConversations<CloudConversation>(
+          (params) => {
+            const config = { params, __canSend: current }
+            return omiApi.get<CloudConversation[]>('/v1/conversations', config)
+          },
           folderFilter,
           dateRange
         )) {
-          cloudLite = list
-          cloudIds = new Set(list.map((c) => c.id))
-          out.length = 0
-          for (const c of list) {
-            const created = c.created_at ? new Date(c.created_at).getTime() : 0
-            out.push({
-              id: c.id,
-              title: c.structured?.title || 'Untitled conversation',
-              emoji: c.structured?.emoji || undefined,
-              subtitle: c.created_at ? new Date(c.created_at).toLocaleString() : '',
-              preview:
-                c.structured?.overview ||
-                summarize(c.transcript_segments).slice(0, 200) ||
-                '(no transcript)',
-              source: 'cloud',
-              starred: c.starred ?? undefined,
-              folderId: c.folder_id ?? null,
-              sortAt: created
-            })
+          if (!current()) return null
+          receivedPage = true
+          const complete = status === 'complete'
+          if (
+            complete ||
+            (!keepSnapshot && (status === 'incomplete' || list.length > cloudRows.length))
+          ) {
+            await paint(list, complete)
+            if (!current()) return null
           }
-          await commit()
-          committed = true
-          // A newer load (refresh, account switch) owns the list now: stop paging.
-          if (!shouldCommit(gen, loadGenRef.current) || getCacheUid() !== originUid) return cloudIds
+          // The merge poll can only infer that originals are gone from a full list.
+          if (complete) return cloudIds
+          if (status === 'incomplete') setIncomplete(true)
         }
       } catch (e) {
-        const msg = (e as Error).message
-        conversationsCache.error = msg
-        setError(msg)
+        if (!current()) return null
+        if (receivedPage) {
+          setIncomplete(true)
+        } else {
+          const msg = (e as Error).message
+          conversationsCache.error = msg
+          setError(msg)
+        }
+        if (!keepSnapshot && cloudRows.length === 0) await paint([], false)
       }
-      // A first page that never arrived still shows the local rows under the error.
-      if (!committed) await commit()
-      return cloudIds
+      return null
     },
     [folderFilter, dateRange]
   )
@@ -318,7 +311,7 @@ export function Conversations(): React.JSX.Element {
   // Leaving the panel must invalidate in-flight loadAll commits so a fetch that
   // started while visible cannot publish/setState after the route is hidden.
   useEffect(() => {
-    if (!panelIsActive) {
+    return () => {
       loadGenRef.current += 1
     }
   }, [panelIsActive])
@@ -394,7 +387,11 @@ export function Conversations(): React.JSX.Element {
             const merged = [...getPendingConversations(), ...cloud, ...localRows].sort(
               (a, b) => b.sortAt - a.sortAt
             )
-            if (isDefaultView(folderFilter, dateRange)) {
+            if (
+              canPublishRef.current &&
+              conversationsCache.loaded &&
+              isDefaultView(folderFilter, dateRange)
+            ) {
               publishConversationsCache(merged)
             }
             return merged
@@ -717,6 +714,17 @@ export function Conversations(): React.JSX.Element {
             Cloud conversations: {error}
           </div>
         )}
+        {incomplete && (
+          <div
+            role="status"
+            className="surface-panel mx-auto mb-5 flex max-w-5xl items-center justify-between gap-3 px-4 py-3 text-sm text-white/60"
+          >
+            Some conversations could not be loaded.
+            <button className="btn-ghost" onClick={() => void loadAll()}>
+              Retry
+            </button>
+          </div>
+        )}
         {(unsyncedPast > 0 || backfillRunning) && (
           <div className="surface-panel mx-auto mb-5 flex max-w-5xl items-center justify-between gap-3 px-4 py-3">
             <span className="text-sm text-white/60">
@@ -744,7 +752,7 @@ export function Conversations(): React.JSX.Element {
             ))}
           </ul>
         )}
-        {!loading && visible.length === 0 && (
+        {!loading && !incomplete && visible.length === 0 && (
           <EmptyState
             icon={GanttChartSquare}
             title={anyFilter ? 'No matching conversations' : 'No conversations yet'}

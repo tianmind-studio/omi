@@ -128,32 +128,61 @@ export function buildConversationQuery(
   return params
 }
 
-/** Every cloud conversation for the filter, in the backend's order (newest
- *  first), paged until the backend returns a short page. Yields the rows loaded
- *  so far after each page (the same array, grown in place), so a caller can paint
- *  the newest rows before older pages arrive. The list, its client-side
- *  type/search filters and the sync reconcile all treat the result as the
- *  complete set, so stopping after the first page hid everything older than the
- *  newest 100. */
-export async function* fetchAllConversations<T>(
-  fetchPage: (query: Record<string, string | number | boolean>) => Promise<unknown>,
+type ConversationPage<T> = {
+  rows: T[]
+  status: 'more' | 'complete' | 'incomplete'
+}
+
+/** A page can be short or even empty after the server hides rows. Advance by
+ *  storage rows, not by visible (or distinct) IDs. Keep offset as the backend's
+ *  fallback if a cursor expires. Only a complete snapshot is safe to cache. */
+export async function* fetchAllConversations<T extends { id: string }>(
+  fetchPage: (query: ReturnType<typeof buildConversationQuery>) => Promise<{
+    data: T[]
+    headers?: Record<string, unknown>
+  }>,
   folder: FolderFilter,
   dateRange: DateRange
-): AsyncGenerator<T[]> {
-  const all: T[] = []
-  for (let page = 0; page < MAX_CONVERSATION_PAGES; page++) {
-    const data = await fetchPage(
-      buildConversationQuery(
-        folder,
-        dateRange,
-        CONVERSATION_PAGE_SIZE,
-        page * CONVERSATION_PAGE_SIZE
-      )
+): AsyncGenerator<ConversationPage<T>> {
+  const byId = new Map<string, T>()
+  let offset = 0
+  let cursor: string | undefined
+  for (let page = 1; page <= MAX_CONVERSATION_PAGES; page++) {
+    const query = buildConversationQuery(folder, dateRange, CONVERSATION_PAGE_SIZE, offset)
+    if (cursor) query.cursor = cursor
+    const response = await fetchPage(query)
+    if (!Array.isArray(response.data)) {
+      yield { rows: [...byId.values()], status: 'incomplete' }
+      return
+    }
+    for (const row of response.data) {
+      if (!byId.has(row.id)) byId.set(row.id, row)
+    }
+    const headers = new Map(
+      Object.entries(response.headers ?? {}).map(([key, value]) => [
+        key.toLowerCase(),
+        String(value).trim()
+      ])
     )
-    const rows: T[] = Array.isArray(data) ? data : []
-    all.push(...rows)
-    yield all
-    if (rows.length < CONVERSATION_PAGE_SIZE) break
+    const size = headers.get('x-omi-conversation-page-size')
+    const advance =
+      size === undefined ? response.data.length : /^\d+$/.test(size) ? Number(size) : NaN
+    const more = headers.get('x-omi-has-more')?.toLowerCase()
+    const hasMore = more === undefined ? advance >= CONVERSATION_PAGE_SIZE : more === 'true'
+    const nextCursor = headers.get('x-omi-next-cursor')
+    const stalled = advance === 0 && (!nextCursor || nextCursor === cursor)
+    const incomplete =
+      headers.get('x-omi-list-truncated')?.toLowerCase() === 'true' ||
+      !Number.isSafeInteger(offset + advance) ||
+      (more !== undefined && more !== 'true' && more !== 'false') ||
+      (hasMore && (stalled || page === MAX_CONVERSATION_PAGES))
+    yield {
+      rows: [...byId.values()],
+      status: incomplete ? 'incomplete' : hasMore ? 'more' : 'complete'
+    }
+    if (incomplete || !hasMore) return
+    offset += advance
+    cursor = nextCursor
   }
 }
 

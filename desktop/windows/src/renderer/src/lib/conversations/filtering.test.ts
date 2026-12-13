@@ -201,64 +201,126 @@ describe('groupConversationsByDate', () => {
 })
 
 describe('fetchAllConversations', () => {
-  const cloudRow = (n: number): { id: string } => ({ id: `c${n}` })
-  const page = (from: number, count: number) =>
-    Array.from({ length: count }, (_, i) => cloudRow(from + i))
-  const collect = async <T>(stream: AsyncIterable<T[]>): Promise<T[][]> => {
-    const yields: T[][] = []
-    for await (const rows of stream) yields.push([...rows])
-    return yields
+  const page = (from: number, count: number, headers: Record<string, string> = {}) => ({
+    data: Array.from({ length: count }, (_, i) => ({ id: String(from + i) })),
+    headers
+  })
+  const collect = async <T>(stream: AsyncIterable<T>): Promise<T[]> => {
+    const results: T[] = []
+    for await (const result of stream) results.push(result)
+    return results
   }
 
-  it('yields each page as it loads and pages until a short one, so nothing older than the first page is lost', async () => {
+  it('falls back to visible page size on older servers and keeps earlier snapshots stable', async () => {
     const fetchPage = vi
       .fn()
       .mockResolvedValueOnce(page(0, 100))
       .mockResolvedValueOnce(page(100, 16))
-    const yields = await collect(fetchAllConversations(fetchPage, { kind: 'all' }, NO_DATE_RANGE))
-    expect(yields.map((rows) => rows.length)).toEqual([100, 116])
-    expect(yields[1][115]).toEqual({ id: 'c115' })
+    const results = await collect(fetchAllConversations(fetchPage, { kind: 'all' }, NO_DATE_RANGE))
+    expect(results.map(({ rows, status }) => [rows.length, status])).toEqual([
+      [100, 'more'],
+      [116, 'complete']
+    ])
+    expect(results[1].rows[115]).toEqual({ id: '115' })
     expect(fetchPage.mock.calls.map(([query]) => [query.limit, query.offset])).toEqual([
       [100, 0],
       [100, 100]
     ])
   })
 
-  it('stops on the empty page that follows a total that is a multiple of the page size', async () => {
-    const fetchPage = vi.fn().mockResolvedValueOnce(page(0, 100)).mockResolvedValueOnce([])
-    const yields = await collect(fetchAllConversations(fetchPage, { kind: 'all' }, NO_DATE_RANGE))
-    expect(yields.map((rows) => rows.length)).toEqual([100, 100])
+  it('stops after a full legacy page followed by an empty page', async () => {
+    const fetchPage = vi
+      .fn()
+      .mockResolvedValueOnce(page(0, 100))
+      .mockResolvedValueOnce(page(100, 0))
+    const results = await collect(fetchAllConversations(fetchPage, { kind: 'all' }, NO_DATE_RANGE))
+    expect(results[1]).toEqual({ rows: page(0, 100).data, status: 'complete' })
     expect(fetchPage).toHaveBeenCalledTimes(2)
   })
 
-  it('treats a non-array page as empty', async () => {
-    const fetchPage = vi.fn().mockResolvedValue({ data: [] })
+  it('follows storage advances across short and hidden-only pages, keeping filters and a cursor fallback', async () => {
+    const fetchPage = vi
+      .fn()
+      .mockResolvedValueOnce(
+        page(0, 1, {
+          'X-Omi-Has-More': 'true',
+          'X-Omi-Conversation-Page-Size': '112',
+          'X-Omi-Next-Cursor': 'next'
+        })
+      )
+      .mockResolvedValueOnce(
+        page(1, 0, {
+          'x-omi-has-more': 'true',
+          'x-omi-conversation-page-size': '9'
+        })
+      )
+      .mockResolvedValueOnce(page(1, 100, { 'x-omi-has-more': 'false' }))
+    const range = {
+      start: Date.parse('2026-07-01T00:00:00Z'),
+      end: Date.parse('2026-07-02T00:00:00Z')
+    }
+    const results = await collect(fetchAllConversations(fetchPage, { kind: 'starred' }, range))
+    expect(results.map(({ rows, status }) => [rows.length, status])).toEqual([
+      [1, 'more'],
+      [1, 'more'],
+      [101, 'complete']
+    ])
+    const filters = {
+      limit: 100,
+      starred: true,
+      start_date: '2026-07-01T00:00:00.000Z',
+      end_date: '2026-07-02T00:00:00.000Z'
+    }
+    expect(fetchPage.mock.calls.map(([query]) => query)).toEqual([
+      { ...filters, offset: 0 },
+      { ...filters, offset: 112, cursor: 'next' },
+      { ...filters, offset: 121 }
+    ])
+  })
+
+  it('deduplicates within and across pages without counting distinct IDs as the offset', async () => {
+    const fetchPage = vi
+      .fn()
+      .mockResolvedValueOnce({
+        data: [{ id: 'a' }, { id: 'a' }],
+        headers: { 'X-Omi-Has-More': 'true' }
+      })
+      .mockResolvedValueOnce({ data: [{ id: 'a' }, { id: 'b' }] })
+    const results = await collect(fetchAllConversations(fetchPage, { kind: 'all' }, NO_DATE_RANGE))
+    expect(results[1]).toEqual({ rows: [{ id: 'a' }, { id: 'b' }], status: 'complete' })
+    expect(fetchPage.mock.calls[1][0]).toEqual({ limit: 100, offset: 2 })
+  })
+
+  it('does not publish a budget-truncated page as the end, even with has-more=false', async () => {
+    const fetchPage = vi.fn().mockResolvedValue(
+      page(0, 1, {
+        'X-Omi-List-Truncated': 'true',
+        'X-Omi-Has-More': 'false'
+      })
+    )
     expect(await collect(fetchAllConversations(fetchPage, { kind: 'all' }, NO_DATE_RANGE))).toEqual(
-      [[]]
+      [{ rows: [{ id: '0' }], status: 'incomplete' }]
     )
     expect(fetchPage).toHaveBeenCalledTimes(1)
   })
 
-  it('carries the server-side folder and date filters into every page', async () => {
-    const fetchPage = vi.fn().mockResolvedValue([])
-    const thatDay = {
-      start: Date.parse('2026-07-01T00:00:00Z'),
-      end: Date.parse('2026-07-02T00:00:00Z')
-    }
-    await collect(fetchAllConversations(fetchPage, { kind: 'starred' }, thatDay))
-    expect(fetchPage.mock.calls[0][0]).toMatchObject({
-      starred: true,
-      start_date: '2026-07-01T00:00:00.000Z',
-      end_date: '2026-07-02T00:00:00.000Z'
-    })
+  it.each([
+    { data: null },
+    page(0, 0, { 'X-Omi-Has-More': 'true' }),
+    page(0, 1, { 'X-Omi-Has-More': 'true', 'X-Omi-Conversation-Page-Size': '1x' })
+  ])('stops incomplete for an invalid or non-advancing page: %j', async (response) => {
+    const fetchPage = vi.fn().mockResolvedValue(response)
+    const results = await collect(fetchAllConversations(fetchPage, { kind: 'all' }, NO_DATE_RANGE))
+    expect(results.map(({ status }) => status)).toEqual(['incomplete'])
   })
 
-  it('requests the next page only when the caller asks for it', async () => {
+  it('requests pages lazily and signals incomplete if the server never stops', async () => {
     const fetchPage = vi.fn().mockResolvedValue(page(0, 100))
     const stream = fetchAllConversations(fetchPage, { kind: 'all' }, NO_DATE_RANGE)
     await stream.next()
     expect(fetchPage).toHaveBeenCalledTimes(1)
-    await stream.next()
-    expect(fetchPage).toHaveBeenCalledTimes(2)
+    const rest = await collect(stream)
+    expect(fetchPage).toHaveBeenCalledTimes(200)
+    expect(rest.at(-1)).toEqual({ rows: page(0, 100).data, status: 'incomplete' })
   })
 })
