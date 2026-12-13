@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest'
+import { DeviceTransportError } from '../transport/deviceTransport'
 import { RingDrain, type DrainSink, type StorageTransport } from './ringDrain'
 import { RING_RECORD_BYTES } from './storageProtocol'
 import type { DrainedChunk } from './storageChunker'
@@ -31,10 +32,13 @@ const statusBytes = (
   return bytes
 }
 
-const infoNotification = (readSeq: number): Uint8Array => {
+const infoNotification = (readSeq: number, count = 1): Uint8Array => {
   const bytes = new Uint8Array(31)
   bytes[0] = 0x02
-  new DataView(bytes.buffer).setUint32(5, readSeq, false)
+  const view = new DataView(bytes.buffer)
+  view.setBigUint64(1, BigInt(readSeq))
+  view.setBigUint64(9, BigInt(readSeq + count))
+  view.setUint16(29, RING_RECORD_BYTES)
   return bytes
 }
 
@@ -61,10 +65,13 @@ interface Harness {
 const harness = (
   over: {
     status?: Uint8Array | null
+    info?: Uint8Array | null
+    advanceAck?: number | null
     autoRespond?: (written: Uint8Array, emit: (b: Uint8Array) => void) => void
     /** Every wait elapses immediately, exercising the give-up paths. */
     instantTimeouts?: boolean
     shouldStop?: () => boolean
+    onPersist?: () => void
     chunkSeconds?: number
     frameLengthBytes?: number
   } = {}
@@ -82,10 +89,16 @@ const harness = (
     writeCommand: async (bytes) => {
       written.push(bytes)
       if (writeErrorAt !== null && bytes[0] === writeErrorAt.match) throw writeErrorAt.error
+      if (bytes[0] === 0x10 && over.info !== null) {
+        emit(over.info ?? infoNotification(7))
+      }
+      if (bytes[0] === 0x12 && over.advanceAck !== null) {
+        emit(Uint8Array.of(0x01, over.advanceAck ?? 0))
+      }
       over.autoRespond?.(bytes, emit)
     },
     readStatus: async () => {
-      if (over.status === null) throw new Error('no status characteristic')
+      if (over.status === null) throw DeviceTransportError.characteristicNotFound('status')
       return over.status ?? statusBytes()
     },
     subscribe: (cb) => {
@@ -114,6 +127,7 @@ const harness = (
     persist: async (chunk) => {
       if (persistError !== null) throw persistError
       persisted.push(chunk)
+      over.onPersist?.()
     }
   }
 
@@ -145,10 +159,6 @@ const harness = (
 const respondWithRecord =
   (nextSeq: number, epoch = EPOCH) =>
   (written: Uint8Array, emit: (b: Uint8Array) => void): void => {
-    if (written[0] === 0x10) {
-      emit(infoNotification(7))
-      return
-    }
     if (written[0] !== 0x11) return
     emit(
       dataNotification(
@@ -163,10 +173,10 @@ const respondWithRecord =
 
 describe('RingDrain', () => {
   it('reads records, stores them, then advances the device pointer', async () => {
-    const h = harness({ autoRespond: respondWithRecord(99) })
+    const h = harness({ autoRespond: respondWithRecord(8) })
     const result = await h.drain.drain()
 
-    expect(result).toMatchObject({ kind: 'drained', records: 1, chunks: 1, advancedTo: 99n })
+    expect(result).toMatchObject({ kind: 'drained', records: 1, chunks: 1, advancedTo: 8n })
     expect(h.persisted.length).toBe(1)
     expect(h.persisted[0].frames.map((f) => Array.from(f))).toEqual([
       [1, 2, 3],
@@ -180,11 +190,137 @@ describe('RingDrain', () => {
   })
 
   it('resumes from the sequence the device reports, not from zero', async () => {
-    const h = harness({ autoRespond: respondWithRecord(50) })
-    await h.drain.drain()
+    const h = harness({
+      info: null,
+      autoRespond: (written, emit) => {
+        if (written[0] === 0x10) setTimeout(() => emit(infoNotification(7)), 0)
+        respondWithRecord(8)(written, emit)
+      }
+    })
+    expect(await h.drain.drain()).toMatchObject({ kind: 'drained', advancedTo: 8n })
     const read = h.written.find((w) => w[0] === 0x11)!
     // read_seq 7 came from the info notification.
-    expect(Array.from(read.subarray(1))).toEqual([0, 0, 0, 0, 0, 0, 0, 7])
+    expect(Array.from(read.subarray(1))).toEqual([0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 1])
+  })
+
+  it('does not guess sequence zero if INFO never arrives', async () => {
+    const h = harness({ info: null, instantTimeouts: true })
+    expect(await h.drain.drain()).toMatchObject({ kind: 'incomplete' })
+    expect(h.written.map((w) => w[0])).toEqual([0x03, 0x10, 0x03])
+  })
+
+  it('does not let a stale DONE while waiting for INFO commit an earlier transfer', async () => {
+    const h = harness({
+      info: null,
+      instantTimeouts: true,
+      autoRespond: (w, emit) => {
+        if (w[0] === 0x10) emit(doneNotification(0, 8))
+      }
+    })
+    expect(await h.drain.drain()).toMatchObject({ kind: 'incomplete' })
+    expect(h.written.some((w) => w[0] === 0x12)).toBe(false)
+  })
+
+  it.each([
+    ['a missing record', 2, 0, 9],
+    ['a partial trailing record', 1, 20, 8],
+    ['a mismatched DONE cursor', 1, 0, 9],
+    ['a premature DONE', 2, 0, 8]
+  ] as const)('does not commit %s even on a successful DONE', async (_, count, extra, next) => {
+    const h = harness({
+      info: infoNotification(7, count),
+      autoRespond: (w, emit) => {
+        if (w[0] !== 0x11) return
+        emit(dataNotification(ringRecord(EPOCH, [[1, 2]])))
+        if (extra) emit(dataNotification(new Uint8Array(extra)))
+        emit(doneNotification(0, next))
+      }
+    })
+    expect(await h.drain.drain()).toMatchObject({ kind: 'incomplete' })
+    expect(h.persisted).toEqual([])
+    expect(h.written.some((w) => w[0] === 0x12)).toBe(false)
+  })
+
+  it.each([10, null])(
+    'does not report success without a positive ADVANCE ACK (%s)',
+    async (ack) => {
+      const h = harness({
+        autoRespond: respondWithRecord(8),
+        advanceAck: ack,
+        instantTimeouts: true
+      })
+      expect(await h.drain.drain()).toMatchObject({ kind: 'incomplete' })
+      expect(h.persisted).toHaveLength(1)
+    }
+  )
+
+  it('requires a matching READ_BEGIN when the device sends one', async () => {
+    const h = harness({
+      autoRespond: (w, emit) => {
+        if (w[0] !== 0x11) return
+        const begin = new Uint8Array(13)
+        begin[0] = 0x05
+        begin[8] = 6
+        begin[12] = 1
+        emit(begin)
+        respondWithRecord(8)(w, emit)
+      }
+    })
+    expect(await h.drain.drain()).toMatchObject({ kind: 'incomplete' })
+    expect(h.persisted).toEqual([])
+    expect(h.written.some((w) => w[0] === 0x12)).toBe(false)
+  })
+
+  it('respects cancellation during a pending store before issuing ADVANCE', async () => {
+    let stopped = false
+    const h = harness({
+      autoRespond: respondWithRecord(8),
+      shouldStop: () => stopped,
+      onPersist: () => {
+        stopped = true
+      }
+    })
+    expect(await h.drain.drain()).toMatchObject({ kind: 'incomplete', reason: 'cancelled' })
+    expect(h.persisted).toHaveLength(1)
+    expect(h.written.some((w) => w[0] === 0x12)).toBe(false)
+  })
+
+  it('re-reads INFO after a lost ACK rather than advancing the same range twice', async () => {
+    let next = 7
+    const h = harness({
+      info: null,
+      advanceAck: null,
+      instantTimeouts: true,
+      autoRespond: (w, emit) => {
+        if (w[0] === 0x10) emit(infoNotification(next, 8 - next))
+        respondWithRecord(8)(w, emit)
+        if (w[0] === 0x12) next = 8
+      }
+    })
+    expect(await h.drain.drain()).toMatchObject({ kind: 'incomplete' })
+    expect(await h.drain.drain()).toEqual({ kind: 'idle', reason: 'nothing-to-read' })
+    expect(h.written.filter((w) => w[0] === 0x12)).toHaveLength(1)
+    expect(h.persisted).toHaveLength(1)
+  })
+
+  it('accepts a delayed positive ACK only after a complete record is stored', async () => {
+    const events: string[] = []
+    const h = harness({
+      advanceAck: null,
+      onPersist: () => events.push('stored'),
+      autoRespond: (w, emit) => {
+        respondWithRecord(8)(w, emit)
+        if (w[0] === 0x12) {
+          events.push('advance')
+          setTimeout(() => {
+            events.push('ack')
+            emit(Uint8Array.of(0x01, 0))
+          }, 0)
+        }
+      }
+    })
+    expect(await h.drain.drain()).toMatchObject({ kind: 'drained' })
+    expect(events).toEqual(['stored', 'advance', 'ack'])
   })
 
   it('does not advance when the transfer reports failure', async () => {
@@ -203,7 +339,7 @@ describe('RingDrain', () => {
   })
 
   it('does not advance when storing fails', async () => {
-    const h = harness({ autoRespond: respondWithRecord(99) })
+    const h = harness({ autoRespond: respondWithRecord(8) })
     h.setPersistError(new Error('disk full'))
     const result = await h.drain.drain()
 
@@ -215,7 +351,7 @@ describe('RingDrain', () => {
   })
 
   it('reports incomplete when the advance itself fails, with the audio kept', async () => {
-    const h = harness({ autoRespond: respondWithRecord(99) })
+    const h = harness({ autoRespond: respondWithRecord(8) })
     h.setWriteError(0x12, new Error('write failed'))
     const result = await h.drain.drain()
 
@@ -266,7 +402,7 @@ describe('RingDrain', () => {
         // The transport does not align notifications to records.
         emit(dataNotification(record.subarray(0, 200)))
         emit(dataNotification(record.subarray(200)))
-        emit(doneNotification(0, 5))
+        emit(doneNotification(0, 8))
       }
     })
     const result = await h.drain.drain()
@@ -279,7 +415,13 @@ describe('RingDrain', () => {
     // frames a second, is about 108 seconds of audio ending about now.
     const h = harness({
       status: statusBytes({ rtc: 0, unread: 1000 }),
-      autoRespond: respondWithRecord(1, 946_684_800) // a clearly wrong device time
+      info: infoNotification(7, 1000),
+      autoRespond: (w, emit) => {
+        if (w[0] !== 0x11) return
+        const data = dataNotification(ringRecord(946_684_800, [[1, 2, 3]]))
+        for (let i = 0; i < 1000; i++) emit(data)
+        emit(doneNotification(0, 1007))
+      }
     })
     await h.drain.drain()
     // A wrong capture time would put the recording outside the recovery window
@@ -298,6 +440,7 @@ describe('RingDrain', () => {
     const h = harness({
       status: statusBytes({ rtc: 0, unread: 2 }),
       chunkSeconds: 1,
+      info: infoNotification(0, 2),
       autoRespond: (written, emit) => {
         if (written[0] !== 0x11) return
         emit(dataNotification(record))
@@ -334,7 +477,7 @@ describe('RingDrain', () => {
   })
 
   it('stops an interrupted transfer before starting a new one', async () => {
-    const h = harness({ autoRespond: respondWithRecord(1) })
+    const h = harness({ autoRespond: respondWithRecord(8) })
     await h.drain.drain()
     expect(h.written[0][0]).toBe(0x03)
   })

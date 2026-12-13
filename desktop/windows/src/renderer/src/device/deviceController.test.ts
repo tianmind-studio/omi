@@ -86,6 +86,19 @@ class ScriptedDriver implements BlePhysicalDriver {
   ): Promise<void> {
     if (this.storage === null || characteristicUuid !== STORAGE_UUIDS.dataStream || !data) return
     this.storageWrites.push(data[0])
+    if (data[0] === 0x10) {
+      const info = new Uint8Array(31)
+      info[0] = 0x02
+      info[8] = 42 - this.storage.records.length
+      info[16] = 42
+      new DataView(info.buffer).setUint16(29, RING_RECORD_BYTES)
+      this.notify(STORAGE_UUIDS.service, STORAGE_UUIDS.dataStream, Array.from(info))
+      return
+    }
+    if (data[0] === 0x12) {
+      this.notify(STORAGE_UUIDS.service, STORAGE_UUIDS.dataStream, [0x01, 0])
+      return
+    }
     // 0x11 is "read from this sequence": answer with the records, then done.
     if (data[0] !== 0x11) return
     for (const record of this.storage.records) {

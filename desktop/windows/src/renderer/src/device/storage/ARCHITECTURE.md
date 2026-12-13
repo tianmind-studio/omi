@@ -30,21 +30,20 @@ All three protocols live on service `30295780`. Commands and bulk data share
 | Multi-file (LittleFS) | a numbered listing; read and delete address files by position | `fileDrain.ts` |
 | Legacy SD card | the same file commands with a smaller reply | `storageProtocol.ts` |
 
-`storageDrainService.ts` picks between them: read the ring status first, and only
-fall through to the file listing if the device does not answer it. A ring that
-answers with nothing unread means the device is empty, not that it might speak
-the older protocol, so the file listing is not probed. Sending file commands to a
-ring device can abort a transfer that is already in flight.
+`storageDrainService.ts` picks between them: read the ring status first, and
+only try the file listing for older status formats or a missing characteristic.
+A timeout is not evidence of older firmware. After a ring status is recognized,
+that connection never falls through to file commands, even after a failed read.
 
 ## The two invariants
 
 **A recording is only released once its audio is durably stored.** For the ring
 that means the read pointer is advanced last, after every chunk is persisted; for
-files it means a file is deleted only after its own audio is stored. Anything
-that fails leaves the device holding the audio, so the next pass re-reads it.
-That costs duplicated work and never costs audio. Every failure path in both
-drains exists to preserve this ordering, and the mutation audit in the PR seeds
-regressions against each one.
+files it means a file is deleted only after its own audio is stored. Ring READ
+is bounded by the INFO snapshot. The record count, byte alignment, DONE cursor
+and any READ_BEGIN must agree with that range before persistence. A GATT write
+is not the device's acknowledgment of ADVANCE. If the ACK is lost, the next
+attempt asks for a fresh INFO instead of replaying a possibly committed write.
 
 **Files are deleted highest index first.** The firmware addresses files by their
 position in the listing and re-indexes what remains downward after a delete, so
@@ -53,9 +52,9 @@ recording. `deletionOrder()` is the whole of that rule.
 
 ## Capture time
 
-A recovered recording is identified by its capture source plus its start second,
-and that identity is what the offline log dedupes on. So the timeline has to
-advance.
+The offline log looks up recovered audio by capture source and start second.
+A retry must also match the stored file and recording metadata. A missing file
+or different bytes stop recovery instead of releasing the device's copy.
 
 Both drains anchor on the first payload and place later audio relative to that
 anchor by the duration already read, which is what Flutter does with
@@ -79,14 +78,14 @@ hint and never a value anything decides on.
 | `storageChunker.ts` | groups drained frames into the bounded chunks that become uploads, and stamps each frame |
 | `ringDrain.ts` | the ring transfer and the read-pointer ordering |
 | `fileDrain.ts` | the listing, per-file transfer, and delete ordering |
-| `storageDrainService.ts` | protocol selection, the read-only probe, cancellation, and the sink that writes into the offline log |
+| `storageDrainService.ts` | protocol selection, the storage probe, cancellation, and the sink that writes into the offline log |
 
 ## Who drives it
 
-`deviceController.ts` builds one service per session. On connect it probes only,
-which reads the status characteristic and nothing else, and reports what the
-device is holding. The transfer itself runs only when the user asks for it from
-the Device tab. This matches Flutter, where `setisDeviceStorageSupport` probes on
-connect and `syncAll` is a button. A full device can take minutes to drain and
+`deviceController.ts` builds one service per session. On connect, a ring probe
+only reads status. A file probe sends STOP, waits 500 ms, then sends LIST.
+Neither probe reads audio or issues a delete. The transfer itself runs only when
+the user asks for it from the Device tab. As in Flutter, the app probes on
+connect and waits for a button press. A full device can take minutes to drain and
 shares the radio with the live session, so starting it unprompted would degrade
 recording for people who never asked to recover anything.

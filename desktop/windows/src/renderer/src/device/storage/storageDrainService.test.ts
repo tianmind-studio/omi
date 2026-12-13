@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import { StorageDrainService, encodeFrames, createWalDrainSink } from './storageDrainService'
 import { STORAGE_UUIDS } from '../protocol/uuids'
+import { DeviceTransportError } from '../transport/deviceTransport'
 import type { DeviceConnection } from '../connections/deviceConnection'
 import type { DrainSink } from './ringDrain'
 import type { DrainedChunk } from './storageChunker'
@@ -39,8 +40,21 @@ const fileListing = (files: Array<{ epoch: number; size: number }>): Uint8Array 
   return bytes
 }
 
+function answerRingControl(bytes: Uint8Array, emit: (b: Uint8Array) => void): void {
+  if (bytes[0] === 0x10) {
+    const info = new Uint8Array(31)
+    info[0] = 0x02
+    info[8] = 4
+    info[16] = 5
+    new DataView(info.buffer).setUint16(29, RING_RECORD_BYTES)
+    emit(info)
+  }
+  if (bytes[0] === 0x12) emit(Uint8Array.of(0x01, 0))
+}
+
 interface Script {
-  status?: Uint8Array | 'throw'
+  status?: Uint8Array | 'missing'
+  readStatus?: () => Uint8Array
   onCommand?: (bytes: Uint8Array, emit: (b: Uint8Array) => void) => void
 }
 
@@ -70,7 +84,10 @@ const harness = (
       },
       readCharacteristic: async (_service: string, characteristic: string) => {
         expect(characteristic).toBe(STORAGE_UUIDS.readControl)
-        if (script.status === 'throw') throw new Error('no characteristic')
+        if (script.readStatus) return script.readStatus()
+        if (script.status === 'missing') {
+          throw DeviceTransportError.characteristicNotFound(characteristic)
+        }
         return script.status ?? ringStatus(0)
       },
       subscribeCharacteristic: (
@@ -108,6 +125,7 @@ describe('StorageDrainService', () => {
     const h = harness({
       status: ringStatus(2),
       onCommand: (bytes, emit) => {
+        answerRingControl(bytes, emit)
         if (bytes[0] !== 0x11) return
         emit(Uint8Array.from([0x03, ...ringRecord(EPOCH, [[1, 2, 3]])]))
         const done = new Uint8Array(10)
@@ -125,7 +143,7 @@ describe('StorageDrainService', () => {
   it('falls through to the file listing when the ring reports unsupported', async () => {
     const h = harness({
       // No status characteristic at all is the older firmware shape.
-      status: 'throw',
+      status: 'missing',
       onCommand: (bytes, emit) => {
         if (bytes[0] === 0x10) {
           emit(fileListing([{ epoch: EPOCH, size: 400 }]))
@@ -154,8 +172,42 @@ describe('StorageDrainService', () => {
     expect(h.written).toEqual([])
   })
 
+  it('never sends file commands if ring status becomes unavailable', async () => {
+    let reads = 0
+    const h = harness({
+      readStatus: () => {
+        if (++reads === 1) return ringStatus(0)
+        throw new Error('read timed out')
+      }
+    })
+    expect(await h.service.drainOnce()).toEqual({ kind: 'idle', reason: 'nothing-to-read' })
+    expect(reads).toBe(1)
+    expect(await h.service.drainOnce()).toMatchObject({ kind: 'incomplete', protocol: 'ring' })
+    expect(h.written).toEqual([])
+  })
+
+  it('does not confuse a transient initial status failure with missing firmware support', async () => {
+    const h = harness({
+      readStatus: () => {
+        throw DeviceTransportError.timeout()
+      }
+    })
+    expect(await h.service.probe()).toBeNull()
+    await expect(h.service.drainOnce()).rejects.toThrow('timed out')
+    expect(h.written).toEqual([])
+  })
+
+  it('keeps the ring protocol after a successful probe even on a short status read', async () => {
+    let reads = 0
+    const h = harness({ readStatus: () => (++reads === 1 ? ringStatus(2) : new Uint8Array(8)) })
+    expect(await h.service.probe()).toMatchObject({ protocol: 'ring' })
+    expect(await h.service.probe()).toBeNull()
+    expect(await h.service.drainOnce()).toMatchObject({ kind: 'incomplete', protocol: 'ring' })
+    expect(h.written).toEqual([])
+  })
+
   it('reports unsupported when neither protocol answers', async () => {
-    const h = harness({ status: 'throw' })
+    const h = harness({ status: 'missing' })
     expect(await h.service.drainOnce()).toEqual({ kind: 'unsupported' })
   })
 
@@ -193,7 +245,7 @@ describe('StorageDrainService.probe', () => {
 
   it('falls through to the file listing and sums the stored files', async () => {
     const h = harness({
-      status: 'throw',
+      status: 'missing',
       onCommand: (bytes, emit) => {
         if (bytes[0] !== 0x10) return
         emit(
@@ -211,7 +263,7 @@ describe('StorageDrainService.probe', () => {
   })
 
   it('reports nothing when the device speaks neither protocol', async () => {
-    const h = harness({ status: 'throw' })
+    const h = harness({ status: 'missing' })
     expect(await h.service.probe()).toBeNull()
   })
 
@@ -223,6 +275,7 @@ describe('StorageDrainService.probe', () => {
     const h = harness({
       status: ringStatus(2),
       onCommand: (bytes, emit) => {
+        answerRingControl(bytes, emit)
         if (bytes[0] !== 0x11) return
         void gate.then(() => {
           emit(Uint8Array.from([0x03, ...ringRecord(EPOCH, [[1, 2, 3]])]))

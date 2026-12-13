@@ -84,6 +84,8 @@ export function createStorageTransport(
 }
 
 export class StorageDrainService {
+  // This service lives for one connection. A failed read cannot change its protocol.
+  private ringDetected = false
   private running = false
   private stopRequested = false
 
@@ -120,6 +122,7 @@ export class StorageDrainService {
         framesPerSecond
       }).status()
       if (ringStatus !== null) {
+        this.ringDetected = true
         if (ringStatus.unreadPackets === 0) return null
         const bytes = ringStatus.unreadPackets * PAYLOAD_BYTES
         return {
@@ -130,6 +133,7 @@ export class StorageDrainService {
         }
       }
 
+      if (this.ringDetected) return null
       const files = await new FileDrain({
         transport,
         sink: this.options.sink,
@@ -175,9 +179,13 @@ export class StorageDrainService {
         onProgress: (p) =>
           this.options.onProgress?.(`Recovering ${p.records} recorded packets from your device`)
       })
-      const ringStatus = await ring.status()
+      const ringStatus = await ring.status().catch((error: unknown) => {
+        if (this.ringDetected) return null
+        throw error
+      })
       if (ringStatus !== null) {
-        const result = await ring.drain()
+        this.ringDetected = true
+        const result = await ring.drain(ringStatus)
         if (result.kind === 'drained') {
           return { kind: 'drained', chunks: result.chunks, protocol: 'ring' }
         }
@@ -189,8 +197,15 @@ export class StorageDrainService {
             protocol: 'ring'
           }
         }
-        // The ring answered but had nothing; no reason to probe further.
-        if (result.reason === 'nothing-to-read') return { kind: 'idle', reason: result.reason }
+        return result
+      }
+      if (this.ringDetected) {
+        return {
+          kind: 'incomplete',
+          protocol: 'ring',
+          reason: 'ring status unavailable',
+          chunks: 0
+        }
       }
 
       const files = new FileDrain({

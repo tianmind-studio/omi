@@ -4,8 +4,8 @@
  * The invariant this module exists to protect: the device's read pointer is
  * only advanced after the transfer reported success AND every chunk was
  * durably stored. Advancing earlier tells the device the audio is safe when it
- * is not, and the ring will overwrite it. Any failure leaves the pointer where
- * it was, so the next attempt re-reads the same records.
+ * is not, and the ring will overwrite it. A lost advance ACK is ambiguous: the
+ * next attempt starts from a fresh device snapshot.
  *
  * Ported from Flutter `ring_storage_sync.dart`.
  */
@@ -20,8 +20,11 @@ import {
   parseRingStatus,
   unpackPayload,
   PAYLOAD_BYTES,
+  RING_RECORD_BYTES,
+  type RingNotification,
   type RingStatus
 } from './storageProtocol'
+import { DeviceTransportError } from '../transport/deviceTransport'
 import { StorageChunker, stampFrames, type DrainedChunk } from './storageChunker'
 
 /** First data must arrive within this or the device is not responding. */
@@ -39,6 +42,35 @@ export interface StorageTransport {
   /** Injectable so tests drive timeouts without waiting. */
   sleep: (ms: number, signal: AbortSignal) => Promise<'elapsed' | 'aborted'>
   now: () => number
+}
+
+// A GATT write response confirms delivery, not execution. The storage worker
+// reports INFO and ADVANCE separately on the notification characteristic.
+async function requestControl<K extends 'info' | 'ack'>(
+  transport: StorageTransport,
+  command: Uint8Array,
+  kind: K
+): Promise<Extract<RingNotification, { kind: K }>> {
+  const abort = new AbortController()
+  let unsubscribe = (): void => undefined
+  const reply = new Promise<Extract<RingNotification, { kind: K }>>((resolve) => {
+    unsubscribe = transport.subscribe((raw) => {
+      const event = parseRingNotification(raw)
+      if (event?.kind === kind) resolve(event as Extract<RingNotification, { kind: K }>)
+    })
+  })
+  try {
+    await transport.writeCommand(command)
+    const result = await Promise.race([
+      reply,
+      transport.sleep(FIRST_DATA_TIMEOUT_MS, abort.signal).then(() => null)
+    ])
+    if (result === null) throw new Error(`device did not confirm ${kind}`)
+    return result
+  } finally {
+    abort.abort()
+    unsubscribe()
+  }
 }
 
 export interface DrainSink {
@@ -77,20 +109,41 @@ export class RingDrain {
   async status(): Promise<RingStatus | null> {
     try {
       return parseRingStatus(await this.options.transport.readStatus())
-    } catch {
-      return null
+    } catch (error) {
+      if (error instanceof DeviceTransportError && error.kind === 'characteristicNotFound') {
+        return null
+      }
+      throw error
     }
   }
 
-  async drain(): Promise<RingDrainResult> {
+  async drain(knownStatus?: RingStatus): Promise<RingDrainResult> {
     const { transport, sink } = this.options
-    const status = await this.status()
+    const status = knownStatus ?? (await this.status())
     if (status === null) return { kind: 'idle', reason: 'unsupported' }
     if (status.unreadPackets === 0) return { kind: 'idle', reason: 'nothing-to-read' }
 
     // Kill any transfer left in flight by an interrupted session before
     // starting: the device would otherwise interleave its records with ours.
     await transport.writeCommand(encodeStorageStop()).catch(() => undefined)
+
+    let info: Extract<RingNotification, { kind: 'info' }>
+    try {
+      info = await requestControl(transport, encodeRingInfo(), 'info')
+    } catch (error) {
+      await transport.writeCommand(encodeStorageStop()).catch(() => undefined)
+      const reason = error instanceof Error ? error.message : String(error)
+      return { kind: 'incomplete', reason, records: 0, chunks: 0 }
+    }
+    // A count of zero means "all available" on the wire, not an empty snapshot.
+    const count = Number(info.writeSeq - info.readSeq)
+    if (count === 0) return { kind: 'idle', reason: 'nothing-to-read' }
+    if (count < 0 || count > 0xffffffff || info.packetSize !== RING_RECORD_BYTES) {
+      return { kind: 'incomplete', reason: 'invalid ring info', records: 0, chunks: 0 }
+    }
+    if (this.options.shouldStop?.()) {
+      return { kind: 'incomplete', reason: 'cancelled', records: 0, chunks: 0 }
+    }
 
     const chunker = new StorageChunker({
       framesPerSecond: this.options.framesPerSecond,
@@ -99,7 +152,6 @@ export class RingDrain {
     const persisted: DrainedChunk[] = []
     let records = 0
     let bytes = 0
-    let readSeq: bigint | null = null
     let doneSeq: bigint | null = null
     let failure: string | null = null
     let sawData = false
@@ -120,10 +172,13 @@ export class RingDrain {
 
     const unsubscribe = transport.subscribe((raw) => {
       const notification = parseRingNotification(raw)
-      if (notification === null) return
+      if (notification === null || failure !== null || doneSeq !== null) return
       switch (notification.kind) {
-        case 'info':
-          readSeq = notification.readSeq
+        case 'readBegin':
+          if (notification.startSeq !== info.readSeq || notification.packetCount !== count) {
+            failure = 'device started a different ring range'
+            settle()
+          }
           return
         case 'data': {
           sawData = true
@@ -137,8 +192,7 @@ export class RingDrain {
               // the unread audio is placed as ending about now.
               anchorSeconds = trusted
                 ? record.epochSeconds
-                : Math.floor(transport.now() / 1000) -
-                  this.estimatedUnreadSeconds(status.unreadPackets)
+                : Math.floor(transport.now() / 1000) - this.estimatedUnreadSeconds(count)
             }
             const stamped = stampFrames(
               frames,
@@ -175,12 +229,15 @@ export class RingDrain {
     })
 
     try {
-      await transport.writeCommand(encodeRingInfo()).catch(() => undefined)
-      const startSeq = readSeq ?? 0n
-      await transport.writeCommand(encodeRingRead(startSeq))
+      await transport.writeCommand(encodeRingRead(info.readSeq, count))
 
       const timedOut = await this.waitFor(finished, abort, () => sawData)
       if (timedOut !== null) failure = timedOut
+      // DONE describes what the firmware sent, not what reached this receiver.
+      if (doneSeq !== info.writeSeq || records !== count || this.reassembler.bufferedBytes !== 0) {
+        failure ??= 'incomplete ring range'
+      }
+      if (framesConsumed === 0) failure ??= 'no audio frames received'
     } catch (error) {
       failure = error instanceof Error ? error.message : String(error)
     } finally {
@@ -210,7 +267,12 @@ export class RingDrain {
     // moved ahead of durable storage tells the device to reuse space holding
     // audio that was never saved.
     try {
-      for (const chunk of persisted) await sink.persist(chunk)
+      for (const chunk of persisted) {
+        if (this.options.shouldStop?.()) {
+          return { kind: 'incomplete', reason: 'cancelled', records, chunks: persisted.length }
+        }
+        await sink.persist(chunk)
+      }
     } catch (error) {
       return {
         kind: 'incomplete',
@@ -220,11 +282,14 @@ export class RingDrain {
       }
     }
 
+    if (this.options.shouldStop?.()) {
+      return { kind: 'incomplete', reason: 'cancelled', records, chunks: persisted.length }
+    }
     try {
-      await transport.writeCommand(encodeRingAdvance(doneSeq))
+      const ack = await requestControl(transport, encodeRingAdvance(doneSeq), 'ack')
+      if (!ack.ok) throw new Error(`device rejected advance with status ${ack.status}`)
     } catch (error) {
-      // The audio is safely stored; failing to advance only means the next
-      // drain re-reads it, which duplicates work but never loses anything.
+      // A lost ACK is ambiguous. Never retry the write blindly.
       return {
         kind: 'incomplete',
         reason: `advance failed: ${error instanceof Error ? error.message : String(error)}`,
