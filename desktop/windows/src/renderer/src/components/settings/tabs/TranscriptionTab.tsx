@@ -132,12 +132,15 @@ function VocabularyRow(): React.JSX.Element {
   // Sequence of the newest save: a failed save only reverts when no later save has
   // been made since, so it can never undo a newer change that did reach the server.
   const latestSave = useRef(0)
+  const confirmed = useRef<string[]>([])
 
   useEffect(() => {
     let alive = true
     fetchVocabulary()
       .then((saved) => {
-        if (alive) setTerms(saved)
+        if (!alive) return
+        confirmed.current = saved
+        setTerms(saved)
       })
       .catch(() => {
         if (alive) setLoadFailed(true)
@@ -149,14 +152,18 @@ function VocabularyRow(): React.JSX.Element {
 
   const commit = (next: string[]): void => {
     if (!terms) return
-    const previous = terms
     const normalized = normalizeVocabulary(next)
     setTerms(normalized) // optimistic
     const seq = ++latestSave.current
-    void saveVocabulary(normalized).catch(() => {
-      if (seq === latestSave.current) setTerms(previous)
-      toast('Vocabulary sync failed', { tone: 'warn' })
-    })
+    void saveVocabulary(normalized)
+      .then(() => {
+        confirmed.current = normalized
+      })
+      .catch(() => {
+        if (seq !== latestSave.current) return
+        setTerms(confirmed.current)
+        toast('Vocabulary sync failed', { tone: 'warn' })
+      })
   }
 
   const addDraft = (): void => {

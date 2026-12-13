@@ -3,7 +3,9 @@
 // backend loads it when each /v4/listen session starts and passes it to the STT
 // provider as keywords, so no listen/PTT parameter is needed here. Shared with the
 // macOS and mobile clients. Mac reference: SettingsContentView+Transcription.swift.
+import type { AxiosRequestConfig } from 'axios'
 import { omiApi } from './apiClient'
+import { auth } from './firebase'
 import { setUserVocabulary } from './ptt/userVocabulary'
 
 /** Backend cap (database/users.set_user_transcription_preferences). The backend and
@@ -33,16 +35,39 @@ export function parseVocabularyInput(input: string): string[] {
   return input.split(',')
 }
 
+// The endpoint replaces the entire list. A retry of an older PATCH must finish
+// before a newer edit, even if Settings was closed and reopened in between.
+let pending: { owner: typeof auth.currentUser; done: Promise<void> } | null = null
+
 export async function fetchVocabulary(): Promise<string[]> {
+  const owner = auth.currentUser
+  if (pending?.owner === owner) await pending.done.catch(() => {})
+  if (auth.currentUser !== owner) throw new Error('Vocabulary account changed')
   const res = await omiApi.get<{ vocabulary?: unknown }>('/v1/users/transcription-preferences')
+  if (auth.currentUser !== owner) throw new Error('Vocabulary account changed')
   const list = Array.isArray(res.data?.vocabulary) ? res.data.vocabulary : []
   return normalizeVocabulary(list.filter((t): t is string => typeof t === 'string'))
 }
 
-/** Save the list and, once the backend accepted it, hand it to the PTT keyword cache
- *  so the next push-to-talk turn uses the new terms without a refetch. */
 export async function saveVocabulary(terms: readonly string[]): Promise<void> {
+  const owner = auth.currentUser
   const vocabulary = normalizeVocabulary(terms)
-  await omiApi.patch('/v1/users/transcription-preferences', { vocabulary })
-  setUserVocabulary(vocabulary)
+  const previous = pending?.owner === owner ? pending.done : null
+  const uid = owner?.uid
+  const canSend = (): boolean => auth.currentUser === owner && owner?.uid === uid
+  const write = async (): Promise<void> => {
+    // A failed predecessor doesn't invalidate this complete replacement.
+    if (previous) await previous.catch(() => {})
+    if (!canSend()) throw new Error('Vocabulary account changed')
+    const config: AxiosRequestConfig & { __canSend: () => boolean } = { __canSend: canSend }
+    await omiApi.patch('/v1/users/transcription-preferences', { vocabulary }, config)
+    if (uid && canSend()) setUserVocabulary(vocabulary)
+  }
+  const done = write()
+  pending = { owner, done }
+  try {
+    await done
+  } finally {
+    if (pending?.done === done) pending = null
+  }
 }

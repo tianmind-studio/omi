@@ -17,6 +17,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useAuth } from '../../hooks/useAuth'
 import { auth } from '../../lib/firebase'
+import { watchBarVocabulary } from '../../lib/ptt/userVocabulary'
 import { getPreferences, onPreferencesChange } from '../../lib/preferences'
 import { usePushToTalk } from '../../hooks/usePushToTalk'
 import { useVoicePlaneSupervisor } from '../../hooks/useVoicePlaneSupervisor'
@@ -125,6 +126,11 @@ export function BarApp(): React.JSX.Element {
     document.body.classList.add('bar-body')
     return () => document.body.classList.remove('bar-body')
   }, [])
+
+  useEffect(() => {
+    if (user) return watchBarVocabulary()
+    return undefined
+  }, [user])
 
   useEffect(() => onPreferencesChange((p) => setContinuous(!!p.continuousRecording)), [])
   useEffect(() => onPreferencesChange((p) => setTypedVoice(!!p.floatingBarTypedVoiceEnabled)), [])

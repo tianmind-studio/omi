@@ -7,6 +7,7 @@ import { getPreferences } from '../../../lib/preferences'
 
 // The tab syncs the chosen language to the backend via the shared helper; stub it
 // so the test is hermetic (no firebase/axios/network at import time).
+vi.mock('../../../lib/firebase', () => ({ auth: { currentUser: { uid: 'u1' } } }))
 const syncLanguage = vi.fn().mockResolvedValue(undefined)
 vi.mock('../../../lib/userProfile', () => ({
   syncLanguage: (...a: unknown[]) => syncLanguage(...a)
@@ -155,6 +156,22 @@ describe('TranscriptionTab — custom vocabulary', () => {
     await new Promise((r) => setTimeout(r, 0))
     expect(screen.getByText('Callie')).toBeTruthy()
     expect(screen.getByText('OpenAI')).toBeTruthy()
+  })
+
+  it('rolls two failed edits back to the last confirmed list', async () => {
+    vocab.fetchVocabulary.mockResolvedValue(['Omi'])
+    const first = Promise.withResolvers<void>()
+    vocab.saveVocabulary.mockReturnValueOnce(first.promise).mockRejectedValueOnce(new Error('500'))
+    renderTab()
+    await screen.findByText('Omi')
+    for (const term of ['Callie', 'OpenAI']) {
+      fireEvent.change(input(), { target: { value: term } })
+      fireEvent.keyDown(input(), { key: 'Enter' })
+    }
+    first.reject(new Error('offline'))
+    await waitFor(() => expect(screen.queryByText('OpenAI')).toBeNull())
+    expect(screen.queryByText('Callie')).toBeNull()
+    expect(screen.getByText('Omi')).toBeTruthy()
   })
 
   it('does not add a term on the Enter that confirms an IME composition', async () => {

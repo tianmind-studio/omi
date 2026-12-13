@@ -20,6 +20,7 @@ import {
   refreshUserVocabulary,
   resetUserVocabulary,
   setUserVocabulary,
+  watchBarVocabulary,
   whenUserVocabularySettled
 } from './userVocabulary'
 
@@ -105,6 +106,53 @@ describe('resetUserVocabulary — sign-out', () => {
     expect(getUserVocabulary()).toEqual(['Figma'])
     resetUserVocabulary()
     expect(getUserVocabulary()).toEqual([])
+  })
+})
+
+describe('bar vocabulary refresh', () => {
+  it('only signals a change, without posting terms or the account id', () => {
+    const channel = { close: vi.fn(), postMessage: vi.fn() }
+    vi.stubGlobal(
+      'BroadcastChannel',
+      vi.fn(function () {
+        return channel
+      })
+    )
+    try {
+      setUserVocabulary(['Callie'])
+      expect(channel.postMessage.mock.calls).toEqual([[null]])
+      expect(channel.close).toHaveBeenCalledOnce()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('warms on mount and supersedes an older read when settings change', async () => {
+    const stale = Promise.withResolvers<unknown>()
+    get.mockReturnValueOnce(stale.promise).mockResolvedValueOnce({ data: { vocabulary: ['new'] } })
+    const close = vi.fn()
+    const channel = { close, onmessage: null as (() => void) | null }
+    vi.stubGlobal(
+      'BroadcastChannel',
+      vi.fn(function () {
+        return channel
+      })
+    )
+    try {
+      const stop = watchBarVocabulary()
+      const initial = whenUserVocabularySettled()
+      channel.onmessage?.()
+      await whenUserVocabularySettled()
+      stale.resolve({ data: { vocabulary: ['old'] } })
+      await initial
+      expect(get).toHaveBeenCalledTimes(2)
+      expect(getUserVocabulary()).toEqual(['new'])
+      stop()
+      expect(close).toHaveBeenCalledOnce()
+      expect(getUserVocabulary()).toEqual([])
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })
 

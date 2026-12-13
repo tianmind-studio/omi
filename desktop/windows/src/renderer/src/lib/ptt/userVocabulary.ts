@@ -36,6 +36,7 @@ async function fetchUserVocabulary(): Promise<string[]> {
 // ── Cache (read synchronously in the PTT hot path, refreshed off it) ───────────
 // Keyed by uid so one account's vocabulary can never leak across a switch.
 
+const VOCABULARY_CHANNEL = 'omi:ptt-vocabulary-changed'
 let cached: { uid: string; vocabulary: string[] } | null = null
 let inFlight: Promise<void> | null = null
 // The uid the in-flight fetch was started for (see refreshUserVocabulary).
@@ -91,6 +92,31 @@ export function setUserVocabulary(vocabulary: readonly string[]): void {
   inFlight = null
   inFlightUid = ''
   cached = { uid, vocabulary: [...vocabulary] }
+  // The bar owns a different renderer. Send no terms or account identifiers:
+  // the receiving window must fetch using its own current session.
+  if (typeof BroadcastChannel !== 'undefined') {
+    const channel = new BroadcastChannel(VOCABULARY_CHANNEL)
+    channel.postMessage(null)
+    channel.close()
+  }
+}
+
+/** Warm the bar independently of the main window, never on the PTT hot path. */
+export function watchBarVocabulary(): () => void {
+  const channel =
+    typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(VOCABULARY_CHANNEL) : null
+  if (channel) {
+    channel.onmessage = () => {
+      // A pre-save GET may still be in flight. Don't deduplicate against it.
+      resetUserVocabulary()
+      if (auth.currentUser) refreshUserVocabulary()
+    }
+  }
+  refreshUserVocabulary()
+  return () => {
+    channel?.close()
+    resetUserVocabulary()
+  }
 }
 
 /** Await the in-flight refresh — tests only (production never blocks on this). */
