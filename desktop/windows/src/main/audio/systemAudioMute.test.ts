@@ -340,6 +340,202 @@ describe('systemAudioMuteBridge — never leave the user muted', () => {
     }
 
     it.each(['destroyed', 'render-process-gone', 'did-start-navigation'])(
+      'restores if %s arrives before the MUTE reply',
+      async (event) => {
+        const ops: number[] = []
+        spawnMock.mockImplementation(() =>
+          makeChild((op, _, child) => {
+            ops.push(op)
+            if (op === OP_HELLO) reply(child, JSON.stringify({ protocolVersion: PROTOCOL_VERSION }))
+            if (op === OP_RESTORE) reply(child, '{"ok":true,"muted":false}')
+          })
+        )
+        const { systemAudioMuteBridge: bridge } = await loadBridge()
+        const owner = requester()
+        const mute = bridge.muteSystemAudio(owner)
+        owner.emit(event, {}, 'http://localhost/bar.html', false, true)
+        expect(ops).not.toContain(OP_RESTORE)
+        const child = spawnMock.mock.results[0].value as FakeChild
+        reply(child, JSON.stringify({ muted: true, deviceId: DEVICE }))
+        await mute
+        expect(bridge.isHoldingMute()).toBe(false)
+        expect(ops).toEqual([OP_HELLO, OP_MUTE, OP_RESTORE])
+        expect(owner.eventNames()).toEqual([])
+      }
+    )
+
+    it('does not re-arm a hold released before its MUTE reply', async () => {
+      vi.useFakeTimers()
+      try {
+        const ops: number[] = []
+        spawnMock.mockImplementation(liveHelper((op) => ops.push(op)))
+        const { systemAudioMuteBridge: bridge, MUTE_MAX_HOLD_MS } = await loadBridge()
+        const owner = requester()
+        const mute = bridge.muteSystemAudio(owner)
+        const restore = bridge.restoreSystemAudio()
+        await Promise.all([mute, restore])
+        expect(owner.eventNames()).toEqual([])
+        await vi.advanceTimersByTimeAsync(MUTE_MAX_HOLD_MS)
+        expect(ops).toEqual([OP_HELLO, OP_MUTE, OP_RESTORE])
+        expect(recordFallbackMock).not.toHaveBeenCalled()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('does not take a mute for an already destroyed requester', async () => {
+      spawnMock.mockImplementation(liveHelper())
+      const { systemAudioMuteBridge: bridge } = await loadBridge()
+      const owner = requester()
+      owner.isDestroyed = () => true
+      await bridge.muteSystemAudio(owner)
+      expect(bridge.isHoldingMute()).toBe(false)
+      expect(owner.eventNames()).toEqual([])
+    })
+
+    it('drops a pending owner if the helper declines the mute', async () => {
+      spawnMock.mockImplementation(() =>
+        makeChild((op, _, child) => {
+          if (op === OP_HELLO) reply(child, JSON.stringify({ protocolVersion: PROTOCOL_VERSION }))
+          if (op === OP_MUTE) reply(child, '{"ok":true,"muted":false,"reason":"user_muted"}')
+        })
+      )
+      const { systemAudioMuteBridge: bridge } = await loadBridge()
+      const owner = requester()
+      await bridge.muteSystemAudio(owner)
+      expect(owner.eventNames()).toEqual([])
+      expect(bridge.isHoldingMute()).toBe(false)
+      expect(recordFallbackMock).not.toHaveBeenCalled()
+    })
+
+    it.each(['confirmed', 'retry', 'negative', 'malformed', 'silent'] as const)(
+      'reports forced recovery once, only after the helper result (%s)',
+      async (scenario) => {
+        vi.useFakeTimers()
+        try {
+          const restored: string[] = []
+          spawnMock.mockImplementation(() =>
+            makeChild((op, payload, child) => {
+              if (op === OP_HELLO)
+                reply(child, JSON.stringify({ protocolVersion: PROTOCOL_VERSION }))
+              if (op === OP_MUTE) reply(child, JSON.stringify({ muted: true, deviceId: DEVICE }))
+              if (op !== OP_RESTORE) return
+              restored.push(JSON.parse(payload).deviceId)
+              if (scenario === 'silent') return
+              const success =
+                scenario === 'confirmed' || (scenario === 'retry' && restored.length > 1)
+              const failure = scenario === 'malformed' ? 'bad frame' : '{"ok":false}'
+              setTimeout(() => reply(child, success ? '{"ok":true,"muted":false}' : failure), 50)
+            })
+          )
+          const { systemAudioMuteBridge: bridge } = await loadBridge()
+          const owner = requester()
+          await bridge.muteSystemAudio(owner)
+          owner.emit('destroyed')
+          await vi.advanceTimersByTimeAsync(49)
+          expect.soft(recordFallbackMock).not.toHaveBeenCalled()
+          expect(bridge.isHoldingMute()).toBe(true)
+          await vi.advanceTimersByTimeAsync(60_000)
+          const attempts = scenario === 'confirmed' ? 1 : scenario === 'retry' ? 2 : 4
+          expect(restored).toEqual(Array(attempts).fill(DEVICE))
+          expect(bridge.isHoldingMute()).toBe(attempts === 4)
+          expect(recordFallbackMock).toHaveBeenCalledTimes(1)
+          expect(recordFallbackMock).toHaveBeenCalledWith(
+            expect.objectContaining({
+              trigger: 'destroyed',
+              outcome: attempts === 4 ? 'exhausted' : 'recovered'
+            })
+          )
+        } finally {
+          vi.useRealTimers()
+        }
+      }
+    )
+
+    it('ignores a late reply from the previous helper during a retry', async () => {
+      vi.useFakeTimers()
+      try {
+        spawnMock.mockImplementation(() =>
+          makeChild((op, _, child) => {
+            if (op === OP_HELLO) reply(child, JSON.stringify({ protocolVersion: PROTOCOL_VERSION }))
+            if (op === OP_MUTE) reply(child, JSON.stringify({ muted: true, deviceId: DEVICE }))
+          })
+        )
+        const { systemAudioMuteBridge: bridge } = await loadBridge()
+        const owner = requester()
+        await bridge.muteSystemAudio(owner)
+        owner.emit('destroyed')
+        const old = spawnMock.mock.results[0].value as FakeChild
+        old.emit('exit', 1)
+        await vi.advanceTimersByTimeAsync(1000)
+        const current = spawnMock.mock.results[1].value as FakeChild
+        reply(old, '{"ok":true,"muted":false}')
+        await vi.advanceTimersByTimeAsync(0)
+        expect(recordFallbackMock).not.toHaveBeenCalled()
+        expect(bridge.isHoldingMute()).toBe(true)
+        reply(current, '{"ok":true,"muted":false}')
+        await vi.advanceTimersByTimeAsync(0)
+        expect(recordFallbackMock).toHaveBeenCalledTimes(1)
+        expect(bridge.isHoldingMute()).toBe(false)
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('does not retry a failed RESTORE across an already queued new hold', async () => {
+      vi.useFakeTimers()
+      try {
+        let restores = 0
+        spawnMock.mockImplementation(() =>
+          makeChild((op, _, child) => {
+            if (op === OP_HELLO) reply(child, JSON.stringify({ protocolVersion: PROTOCOL_VERSION }))
+            if (op === OP_MUTE) reply(child, JSON.stringify({ muted: true, deviceId: DEVICE }))
+            if (op === OP_RESTORE) {
+              restores++
+              reply(child, restores === 1 ? '{"ok":false}' : '{"ok":true,"muted":false}')
+            }
+          })
+        )
+        const { systemAudioMuteBridge: bridge } = await loadBridge()
+        await bridge.muteSystemAudio(requester())
+        const previous = bridge.restoreSystemAudio()
+        const next = requester()
+        await bridge.muteSystemAudio(next)
+        await previous
+        await vi.advanceTimersByTimeAsync(5000)
+        expect(restores).toBe(1)
+        expect(next.listenerCount('destroyed')).toBe(1)
+        expect(bridge.isHoldingMute()).toBe(true)
+        await bridge.restoreSystemAudio()
+        expect(bridge.isHoldingMute()).toBe(false)
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('does not let an old recovery timer restore the next hold', async () => {
+      vi.useFakeTimers()
+      try {
+        const ops: number[] = []
+        spawnMock.mockImplementation(liveHelper((op) => ops.push(op)))
+        const { systemAudioMuteBridge: bridge } = await loadBridge()
+        await bridge.muteSystemAudio(requester())
+        const child = spawnMock.mock.results[0].value as FakeChild
+        child.emit('exit', 1)
+        await bridge.restoreSystemAudio()
+        const next = requester()
+        await bridge.muteSystemAudio(next)
+        await vi.advanceTimersByTimeAsync(5000)
+        expect(bridge.isHoldingMute()).toBe(true)
+        expect(next.listenerCount('destroyed')).toBe(1)
+        expect(ops.filter((op) => op === OP_RESTORE)).toHaveLength(1)
+        await bridge.restoreSystemAudio()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it.each(['destroyed', 'render-process-gone', 'did-start-navigation'])(
       'restores when the renderer that requested the mute is lost (%s)',
       async (event) => {
         const ops: number[] = []

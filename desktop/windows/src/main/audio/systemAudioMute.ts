@@ -43,6 +43,8 @@ const MAX_STRANDED_RECOVERIES = 3
 // mute whose renderer and key-up both disappeared cannot outlive the session.
 export const MUTE_MAX_HOLD_MS = 10 * 60 * 1000
 
+type MuteClaim = { release: () => void; engage: () => void }
+
 type Pending = {
   resolve: (json: string) => void
   reject: (e: Error) => void
@@ -63,12 +65,14 @@ class SystemAudioMuteBridge {
   // us un-strand a mute whose helper died before it could restore.
   private heldDeviceId: string | null = null
   private strandedRecoveries = 0
+  private recoveryTimer: NodeJS.Timeout | null = null
+  private recoveryTrigger: string | null = null
   // Set on app quit — stops the recovery path from re-spawning a helper into a
   // shutting-down app (the graceful stdin close already makes it self-unmute).
   private disposed = false
 
-  // Main-process ownership of the engaged mute — see claimOwnership().
-  private ownership: { release: () => void } | null = null
+  // Watch the requester before MUTE can race its teardown.
+  private ownership: MuteClaim | null = null
 
   private ensureStarted(): void {
     if (this.child || this.unavailable || this.disposed) return
@@ -81,6 +85,7 @@ class SystemAudioMuteBridge {
     this.child = child
 
     const decoder = new FrameDecoder((json) => {
+      if (this.child !== child) return
       const pending = this.queue.shift()
       if (!pending) return
       clearTimeout(pending.timer)
@@ -192,27 +197,43 @@ class SystemAudioMuteBridge {
     this.recoverStrandedMute()
   }
 
-  /** The helper died while we believe it held a mute. Its `finally` normally
-   *  unmutes on the way out, but a hard kill (TerminateProcess) skips that — and
-   *  the mute is persistent OS state, so the user would be left with silent
-   *  speakers. Re-spawn and replay RESTORE with the id we watched it mute; the
-   *  helper's hint path unmutes exactly that endpoint. */
+  private finishRecovery(outcome: 'recovered' | 'exhausted'): void {
+    const trigger = this.recoveryTrigger
+    this.recoveryTrigger = null
+    if (!trigger) return
+    recordFallback({
+      component: 'other',
+      from: 'system_audio_mute',
+      to: 'none',
+      reason: 'other',
+      outcome,
+      trigger
+    })
+  }
+
+  private cancelRecoveryTimer(): void {
+    if (this.recoveryTimer) clearTimeout(this.recoveryTimer)
+    this.recoveryTimer = null
+  }
+
+  /** Retry a lost helper or a failed RESTORE with the original endpoint hint. */
   private recoverStrandedMute(): void {
-    if (!this.heldDeviceId || this.unavailable || this.disposed) return
-    if (this.strandedRecoveries >= MAX_STRANDED_RECOVERIES) {
+    if (!this.heldDeviceId || this.disposed || this.recoveryTimer) return
+    if (this.unavailable || this.strandedRecoveries >= MAX_STRANDED_RECOVERIES) {
+      this.finishRecovery('exhausted')
       console.error(
         `[win-audio-helper] GAVE UP restoring a stranded mute on ${this.heldDeviceId} after ` +
-          `${MAX_STRANDED_RECOVERIES} attempts — the user may need to unmute manually.`
+          `${this.strandedRecoveries} attempts — the user may need to unmute manually.`
       )
       return
     }
     this.strandedRecoveries++
     console.warn(
-      `[win-audio-helper] helper died holding a mute — re-spawning to restore ${this.heldDeviceId} ` +
+      `[win-audio-helper] retrying restore for ${this.heldDeviceId} ` +
         `(attempt ${this.strandedRecoveries}/${MAX_STRANDED_RECOVERIES})`
     )
-    const timer = setTimeout(() => void this.restoreSystemAudio(), this.backoff)
-    timer.unref?.()
+    this.recoveryTimer = setTimeout(() => void this.restoreSystemAudio(), this.backoff)
+    this.recoveryTimer.unref?.()
   }
 
   /** Shut the helper down so it can run its own restore. We deliberately do NOT
@@ -274,6 +295,11 @@ class SystemAudioMuteBridge {
    *  blocks PTT — a missing/dead helper is swallowed. `owner` is the renderer
    *  that asked (the IPC sender): main releases the mute itself if it is lost. */
   async muteSystemAudio(owner?: WebContents): Promise<void> {
+    if (owner?.isDestroyed() || this.unavailable || this.disposed) return
+    // Do not replace the endpoint hint while an earlier restore needs a retry.
+    if (this.recoveryTrigger || this.strandedRecoveries) return
+    const claim = this.claimOwnership(owner ?? null)
+    let engaged = false
     try {
       const json = await this.request(OP_MUTE, '{}')
       // A refusal is a legitimate no-op (nothing playing / the user muted the
@@ -288,6 +314,10 @@ class SystemAudioMuteBridge {
       if (res.muted && res.deviceId) {
         // Remember WHAT we muted: if the helper is killed before it can restore,
         // this id is the only way back to the user's audio.
+        // A previous RESTORE can fail with this MUTE already queued behind it.
+        // Its retry must never release the new, now confirmed hold.
+        this.cancelRecoveryTimer()
+        this.strandedRecoveries = 0
         this.heldDeviceId = res.deviceId
         // Flight-record the ENGAGED endpoint mute: it silences the default
         // output device, so its overlap with reply playback is exactly the
@@ -297,7 +327,8 @@ class SystemAudioMuteBridge {
         // Say so: a skip is logged, and an engaged mute that leaves no line is
         // exactly what a "why are my speakers muted" report cannot answer.
         console.log(`[win-audio-helper] mute engaged: ${res.deviceId}`)
-        this.claimOwnership(owner ?? null)
+        engaged = true
+        if (this.ownership === claim) claim.engage()
       } else if (!res.muted && res.reason) {
         console.log(`[win-audio-helper] mute skipped: ${res.reason} (peak=${res.peak ?? 0})`)
         recordVoiceFlight('main', 'system_audio', {
@@ -308,6 +339,8 @@ class SystemAudioMuteBridge {
       }
     } catch {
       /* helper missing / dead / slow — muting is best-effort, never blocks PTT */
+    } finally {
+      if (!engaged && this.ownership === claim) this.releaseOwnership()
     }
   }
 
@@ -316,42 +349,48 @@ class SystemAudioMuteBridge {
    *  mid-mute) can still unmute the exact endpoint we muted. */
   async restoreSystemAudio(): Promise<void> {
     const deviceId = this.heldDeviceId
-    this.releaseOwnership() // a mute being restored has no owner left to lose
+    this.releaseOwnership()
+    this.cancelRecoveryTimer()
+    let json: string
     try {
-      await this.request(OP_RESTORE, JSON.stringify(deviceId ? { deviceId } : {}))
-      // Only clear once the helper has confirmed — a rejected restore must leave
-      // heldDeviceId set so the recovery path can retry it.
-      if (deviceId !== null) {
-        recordVoiceFlight('main', 'system_audio', { action: 'restore', held: true })
-        console.log('[win-audio-helper] mute restored')
-      }
-      this.heldDeviceId = null
-      this.strandedRecoveries = 0
+      json = await this.request(OP_RESTORE, JSON.stringify(deviceId ? { deviceId } : {}))
     } catch {
-      /* helper missing / dead — the exit path re-spawns and retries the restore */
+      // A timeout or child exit already schedules a bounded retry in handleExit.
+      return
     }
+    try {
+      const res = JSON.parse(json) as { ok?: boolean; muted?: boolean }
+      if (res.ok !== true || res.muted !== false) {
+        this.recoverStrandedMute()
+        return
+      }
+    } catch {
+      this.recoverStrandedMute()
+      return
+    }
+    // A pending MUTE can have confirmed while this RESTORE was queued behind it.
+    if (this.heldDeviceId !== null) {
+      recordVoiceFlight('main', 'system_audio', { action: 'restore', held: true })
+      console.log('[win-audio-helper] mute restored')
+    }
+    this.cancelRecoveryTimer()
+    this.heldDeviceId = null
+    this.strandedRecoveries = 0
+    this.finishRecovery('recovered')
   }
 
-  /** Main-process ownership of the mute the helper just engaged. In the normal
-   *  flow the renderer that asked for it owns the hold — its capture teardown
-   *  sends RESTORE — so when that renderer is lost (crash, window closed,
-   *  reload) nobody is left to restore. Main restores instead, and bounds the
-   *  hold for the case where the renderer lives on but its key-up never
-   *  arrives. */
-  private claimOwnership(owner: WebContents | null): void {
+  /** Listen before sending MUTE, but only recover a confirmed mute. A normal
+   *  key-up, lock or suspend releases this claim even if MUTE is still pending. */
+  private claimOwnership(owner: WebContents | null): MuteClaim {
     this.releaseOwnership()
+    let engaged = false
+    let lost: string | undefined
     const forceRestore = (why: string): void => {
-      this.releaseOwnership() // fires once per hold, whatever else is pending
-      console.warn(`[win-audio-helper] system-audio mute outlived its holder (${why}) — restoring`)
-      // Fail-open: the user's audio comes back; this hold just stops muting.
-      recordFallback({
-        component: 'other',
-        from: 'system_audio_mute',
-        to: 'none',
-        reason: 'other',
-        outcome: 'recovered',
-        trigger: why
-      })
+      if (!engaged) {
+        lost ??= why
+        return
+      }
+      this.recoveryTrigger = why
       void this.restoreSystemAudio()
     }
     const timer = setTimeout(
@@ -383,7 +422,15 @@ class SystemAudioMuteBridge {
         owner.removeListener('did-start-navigation', onNavigated)
       })
     }
-    this.ownership = { release: () => release.splice(0).forEach((fn) => fn()) }
+    const claim = {
+      release: () => release.splice(0).forEach((fn) => fn()),
+      engage: () => {
+        engaged = true
+        if (lost) forceRestore(lost)
+      }
+    }
+    this.ownership = claim
+    return claim
   }
 
   private releaseOwnership(): void {
@@ -397,6 +444,7 @@ class SystemAudioMuteBridge {
     // the helper unmute itself on the way out (its exit `finally`).
     this.disposed = true
     this.releaseOwnership()
+    this.cancelRecoveryTimer()
     this.recycle()
   }
 }
