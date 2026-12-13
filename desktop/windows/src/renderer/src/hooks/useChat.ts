@@ -352,7 +352,9 @@ export function useChat(): UseChat {
     onSettled: () => void
   ): void => {
     const run = async (): Promise<void> => {
-      if (auth.currentUser) {
+      // Returning from a session or app also calls this loader. A fresh per-launch
+      // chat must not import the shared timeline into its next local write.
+      if (mode === 'infinite' && auth.currentUser) {
         try {
           const msgs = await getSessionMessages({ limit: BACKEND_HISTORY_LIMIT })
           if (!isCurrent()) return

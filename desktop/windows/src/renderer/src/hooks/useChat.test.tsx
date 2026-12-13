@@ -1151,6 +1151,56 @@ describe('useChat — rehydrate preserves attachments', () => {
   })
 })
 
+describe('useChat — returning to the default thread', () => {
+  const previous = {
+    id: 'old',
+    text: 'prior launch',
+    sender: 'human',
+    createdAt: '2026-01-01T00:00:00Z'
+  }
+
+  describe.each(['switchThread', 'selectApp'] as const)('%s(null)', (entry) => {
+    async function leaveAndReturn(): Promise<ReturnType<typeof useChat>> {
+      const { result } = renderHook(() => useChat())
+      await act(async () => {
+        await flush()
+      })
+      await act(async () => {
+        result.current[entry]('other')
+        await flush()
+      })
+      expect(sessionMocks.getMessages).toHaveBeenCalledWith(
+        entry === 'switchThread' ? { sessionId: 'other' } : { appId: 'other' }
+      )
+      sessionMocks.getMessages.mockClear()
+      sessionMocks.getMessages.mockResolvedValueOnce([previous])
+      await act(async () => {
+        result.current[entry](null)
+        await flush()
+      })
+      return result.current
+    }
+
+    it('keeps shared history out of a fresh per-launch chat and its next write', async () => {
+      prefs.chatHistoryMode = 'per-launch'
+      const chat = await leaveAndReturn()
+      expect.soft(chat.history).toEqual([])
+      await act(async () => {
+        chat.recordVoiceTurn('new question', 'new reply')
+        await flush()
+      })
+      expect(persisted.at(-1)?.map((m) => m.content)).toEqual(['new question', 'new reply'])
+      expect(sessionMocks.getMessages).not.toHaveBeenCalled()
+    })
+
+    it('still hydrates the ongoing conversation from the backend', async () => {
+      prefs.chatHistoryMode = 'infinite'
+      const chat = await leaveAndReturn()
+      expect(chat.history).toMatchObject([{ id: previous.id, content: previous.text }])
+    })
+  })
+})
+
 describe('useChat — default thread backend hydration (B5 cross-device read parity)', () => {
   // settle waits for at least one message to land in history.
   const settleHistory = async (result: { current: { history: unknown[] } }): Promise<void> => {
