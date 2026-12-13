@@ -3,7 +3,15 @@
 // and everything else runs for real: a real sqlite db, real files on disk.
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { DatabaseSync } from 'node:sqlite'
-import { mkdtempSync, rmSync, existsSync, readFileSync, readdirSync } from 'fs'
+import {
+  mkdtempSync,
+  rmSync,
+  existsSync,
+  readFileSync,
+  readdirSync,
+  unlinkSync,
+  writeFileSync
+} from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 
@@ -98,6 +106,49 @@ describe('WalService.storeRecovered', () => {
     // create a second conversation from the same audio.
     expect(getWal(db, 'omi_1723800000')?.status).toBe('synced')
     expect(listPendingWals(db)).toEqual([])
+  })
+
+  it('does not release different bytes with the same device, time and length', async () => {
+    await service.storeRecovered(recording())
+    const other = recording({ bytes: Uint8Array.of(4, 3, 2, 1) })
+    expect(await service.storeRecovered(other)).toBe('failed')
+    const entry = getWal(db, 'omi_1723800000')!
+    expect(readFileSync(join(userData, 'wal-audio', entry.filePath!))).toEqual(
+      Buffer.from(recording().bytes)
+    )
+    expect(listPendingWals(db)).toHaveLength(1)
+  })
+
+  it('does not acknowledge a pending row whose only file is missing', async () => {
+    await service.storeRecovered(recording())
+    const entry = getWal(db, 'omi_1723800000')!
+    unlinkSync(join(userData, 'wal-audio', entry.filePath!))
+    expect(await service.storeRecovered(recording())).toBe('failed')
+  })
+
+  it('does not truncate unindexed audio after a crash', async () => {
+    const path = join(userData, 'wal-audio', 'audio_omi_opus_16000_1_fs160_1723800000.bin')
+    writeFileSync(path, Uint8Array.of(7, 9))
+    expect(await service.storeRecovered(recording())).toBe('failed')
+    expect(readFileSync(path)).toEqual(Buffer.from([7, 9]))
+    expect(listPendingWals(db)).toEqual([])
+  })
+
+  it('does not accept identical bytes with a different frame count', async () => {
+    await service.storeRecovered(recording())
+    expect(await service.storeRecovered(recording({ totalFrames: 1 }))).toBe('failed')
+  })
+
+  it('does not overwrite a concurrent recovery before its row is visible', async () => {
+    const other = recording({ bytes: Uint8Array.of(4, 3, 2, 1) })
+    const results = await Promise.all([
+      service.storeRecovered(recording()),
+      service.storeRecovered(other)
+    ])
+    expect(results.sort()).toEqual(['failed', 'stored'])
+    const entry = getWal(db, 'omi_1723800000')!
+    const winner = readFileSync(join(userData, 'wal-audio', entry.filePath!))
+    expect(await service.storeRecovered(recording({ bytes: winner }))).toBe('duplicate')
   })
 
   it('keeps recordings from the same device at different times apart', async () => {

@@ -62,6 +62,7 @@ export class WalService {
   private readonly engine: WalSyncEngine
   private timers: Array<ReturnType<typeof setInterval>> = []
   private started = false
+  private readonly recovering = new Set<string>()
 
   constructor(private readonly options: WalServiceOptions) {
     this.directory = join(app.getPath('userData'), WAL_DIRECTORY)
@@ -136,11 +137,9 @@ export class WalService {
    * recording, so the sync engine uploads it exactly like audio the live socket
    * dropped.
    *
-   * Recordings are identified by capture source plus start second. A drain that
-   * is interrupted and retried re-reads records it already delivered, so an id
-   * that is already present is treated as that same recording arriving twice
-   * and is skipped: overwriting it would put an already-uploaded recording back
-   * in the pending queue and produce a duplicate conversation.
+   * A retry can replay an earlier chunk. Device type and start second locate a
+   * candidate, not proof of a duplicate. The caller releases the device copy on
+   * either success result, so an unverified collision must fail closed.
    */
   async storeRecovered(args: {
     bytes: Uint8Array
@@ -166,21 +165,43 @@ export class WalService {
       status: 'miss',
       storage: 'disk'
     })
-    if (getWal(this.options.db, walId(entry)) !== null) return 'duplicate'
-
-    const fileName = walFileName(entry)
-    let written = 0
+    const id = walId(entry)
+    if (this.recovering.has(id)) return 'failed'
+    this.recovering.add(id)
     try {
-      written = await writeFile(join(this.directory, fileName), args.bytes).then(
-        () => args.bytes.byteLength
-      )
+      const fileName = walFileName(entry)
+      const path = join(this.directory, fileName)
+      const existing = getWal(this.options.db, id)
+      if (existing !== null) {
+        if (
+          existing.filePath !== fileName ||
+          existing.storage !== 'disk' ||
+          existing.status === 'corrupted' ||
+          existing.totalFrames !== entry.totalFrames ||
+          existing.seconds !== entry.seconds ||
+          existing.sizeBytes !== args.bytes.byteLength
+        ) {
+          return 'failed'
+        }
+        const saved = await readFile(path)
+        return saved.equals(args.bytes) ? 'duplicate' : 'failed'
+      }
+
+      // Never truncate unindexed audio (e.g. a previous write interrupted before
+      // the SQLite commit). Flush the file before publishing the row to the drain.
+      await writeFile(path, args.bytes, { flag: 'wx', flush: true })
+      upsertWal(this.options.db, { ...entry, filePath: fileName, sizeBytes: args.bytes.byteLength })
+      this.publish()
+      return 'stored'
     } catch (error) {
-      console.error(`[wal] failed to store recovered ${fileName}: ${String(error)}`)
+      console.error(
+        '[wal] failed to verify or store recovered audio',
+        (error as NodeJS.ErrnoException).code
+      )
       return 'failed'
+    } finally {
+      this.recovering.delete(id)
     }
-    upsertWal(this.options.db, { ...entry, filePath: fileName, sizeBytes: written })
-    this.publish()
-    return 'stored'
   }
 
   start(): void {
